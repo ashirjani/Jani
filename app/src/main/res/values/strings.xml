@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">JANI AI</string>
+    <string name="jani_version">JANI AI v1.0</string>
+    <string name="jani_subtitle">Advanced Personal Assistant</string>
+    <string name="jani_tagline">Smarter • Faster • Stronger</string>
+    <string name="jani_core_title">JANI AI</string>
+    <string name="jani_core_subtitle">Your Personal AI Assistant</string>
+    <string name="jani_core_motto">Always Here... Always Active...</string>
+    <string name="accessibility_service_label">JANI AI Device Control</string>
+    <string name="accessibility_service_description">Allows JANI AI to perform user-triggered global navigation actions such as Home, Back, Recents, Notifications, Quick Settings, and Lock Screen when requested by voice or tap.</string>
+    <string name="notification_channel_name">JANI AI Active Assistant</string>
+    <string name="notification_channel_desc">Keeps JANI AI voice and command monitoring active until you stop it.</string>
+</resources>
