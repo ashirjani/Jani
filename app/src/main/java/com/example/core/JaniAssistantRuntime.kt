@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -121,6 +122,9 @@ class JaniAssistantRuntime private constructor(context: Context) {
 
     @Volatile
     var onImageRequestListener: ((String) -> Unit)? = null
+
+    @Volatile
+    private var spokenFatalAuthErrorOnce: Boolean = false
 
     init {
         scope.launch {
@@ -288,7 +292,7 @@ class JaniAssistantRuntime private constructor(context: Context) {
                         _voiceVerifyState.value = VoiceVerifyUiState.Error("Voice profile creation failed. Try again.")
                         return@launch
                     }
-                val combinedWav = SpeakerVerifier.combineWavClips(clips)
+                val combinedWav = SpeakerVerifier.trimSilenceWav(SpeakerVerifier.combineWavClips(clips))
                 withContext(Dispatchers.IO) {
                     ownerVoiceWavFile.writeBytes(combinedWav)
                 }
@@ -638,20 +642,26 @@ class JaniAssistantRuntime private constructor(context: Context) {
                 )
             }
 
+            spokenFatalAuthErrorOnce = false
             _statusBanner.value = defaultListeningBanner()
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Voice audio timed out", e)
-            _aiError.value = "Voice request timed out. Check your connection."
+            voiceEngine.setTranscriptPreview("")
+            _aiError.value = "Network slow — speak again when ready."
             _statusBanner.value = defaultListeningBanner()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Voice audio processing failed", e)
+            voiceEngine.setTranscriptPreview("")
             val formatted = formatAiError(e, latestSettings.customApiKey)
             _aiError.value = formatted
-            _statusBanner.value = "AI LINK INTERRUPTED"
-            if (voiceEngine.continuousMode.value) {
-                voiceEngine.speak("معاف کیجیے، اے آئی کنکشن میں مسئلہ آیا ہے۔", "ur")
+            val lower = formatted.lowercase()
+            val isAuthOrKeyIssue = "api key" in lower || "app check" in lower || "403" in lower
+            _statusBanner.value = if (isAuthOrKeyIssue) "GEMINI KEY NEEDED IN SETTINGS" else defaultListeningBanner()
+            if (isAuthOrKeyIssue && !spokenFatalAuthErrorOnce && voiceEngine.continuousMode.value) {
+                spokenFatalAuthErrorOnce = true
+                voiceEngine.speak("سیٹنگز میں جا کر مفت جیمینائی اے پی آئی کی لگائیں۔", "ur")
             }
         } finally {
             _aiProcessing.value = false
@@ -817,13 +827,18 @@ class JaniAssistantRuntime private constructor(context: Context) {
         if (cachedUid == uid && (memoryCache.isNotEmpty() || messageCache.isNotEmpty())) {
             memoryCache to messageCache
         } else {
-            val memDeferred = async { repository.fetchRecentMemories(uid) }
-            val msgDeferred = async { repository.fetchRecentMessages(uid) }
-            val mems = memDeferred.await()
-            val msgs = msgDeferred.await()
-            memoryCache = mems
-            messageCache = msgs
-            mems to msgs
+            val fetched = withTimeoutOrNull(1_800L) {
+                val memDeferred = async { runCatching { repository.fetchRecentMemories(uid) }.getOrDefault(emptyList()) }
+                val msgDeferred = async { runCatching { repository.fetchRecentMessages(uid) }.getOrDefault(emptyList()) }
+                memDeferred.await() to msgDeferred.await()
+            }
+            if (fetched != null) {
+                memoryCache = fetched.first
+                messageCache = fetched.second
+                fetched
+            } else {
+                memoryCache to messageCache
+            }
         }
     }
 

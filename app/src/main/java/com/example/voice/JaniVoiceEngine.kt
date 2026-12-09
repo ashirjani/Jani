@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
@@ -36,10 +37,10 @@ private const val TAG = "JaniVoiceEngine"
 private const val SAMPLE_RATE = 16_000
 private const val FRAME_SAMPLES = 640 // 40ms @ 16kHz
 private const val FRAME_BYTES = FRAME_SAMPLES * 2
-private const val PRE_ROLL_FRAMES = 9 // 360ms pre-roll
-private const val MIN_SPEECH_FRAMES = 4 // 160ms min utterance (catches short "Suno!" / "Stop!")
-private const val SILENCE_END_FRAMES = 12 // 480ms silence ends utterance cleanly
-private const val MAX_SPEECH_FRAMES = 250 // 10s max single utterance
+private const val PRE_ROLL_FRAMES = 6 // 240ms pre-roll
+private const val MIN_SPEECH_FRAMES = 6 // 240ms min active speech (stops tiny coughs/clicks)
+private const val SILENCE_END_FRAMES = 10 // 400ms silence ends utterance snappily
+private const val MAX_SPEECH_FRAMES = 240 // 9.6s max single utterance
 
 class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
     private val appContext = context.applicationContext
@@ -52,6 +53,7 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var noiseSuppressor: NoiseSuppressor? = null
+    private var echoCanceler: AcousticEchoCanceler? = null
 
     private val _continuousMode = MutableStateFlow(false)
     val continuousMode: StateFlow<Boolean> = _continuousMode.asStateFlow()
@@ -206,8 +208,9 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                 val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_FRAMES + 1)
                 val speechStream = ByteArrayOutputStream(32 * 1024)
 
-                var ambientRms = 75f
+                var ambientRms = 80f
                 var inSpeech = false
+                var wasSpeaking = false
                 var consecutiveVoiceFrames = 0
                 var consecutiveSilenceFrames = 0
                 var totalSpeechFrames = 0
@@ -252,15 +255,17 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                         continue
                     }
 
-                    val speakingNow = _isSpeaking.value || (System.currentTimeMillis() - lastSpokenEndedAtMs < 280L)
+                    val speakingNow = _isSpeaking.value || (System.currentTimeMillis() - lastSpokenEndedAtMs < 650L)
 
                     if (speakingNow) {
+                        wasSpeaking = true
                         // During TTS playback, detect user's voice speaking over JANI for instant barge-in
-                        val bargeThreshold = maxOf(800f, ambientRms * 4.2f)
+                        val bargeThreshold = maxOf(850f, ambientRms * 4.5f)
                         if (rms > bargeThreshold) {
                             bargeInFrames++
                             if (bargeInFrames >= 3) {
                                 stopSpeaking()
+                                wasSpeaking = false
                                 bargeInFrames = 0
                                 inSpeech = true
                                 consecutiveVoiceFrames = 0
@@ -280,9 +285,14 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                         continue
                     }
 
+                    if (wasSpeaking) {
+                        wasSpeaking = false
+                        preRoll.clear()
+                    }
+
                     bargeInFrames = 0
-                    val startThreshold = maxOf(125f, ambientRms * 1.95f)
-                    val keepThreshold = maxOf(95f, ambientRms * 1.50f)
+                    val startThreshold = maxOf(175f, ambientRms * 2.25f)
+                    val keepThreshold = maxOf(125f, ambientRms * 1.65f)
 
                     if (!inSpeech) {
                         if (preRoll.size >= PRE_ROLL_FRAMES) preRoll.removeFirst()
@@ -290,7 +300,7 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
 
                         if (rms > startThreshold) {
                             consecutiveVoiceFrames++
-                            if (consecutiveVoiceFrames >= 2 || rms > startThreshold * 1.45f) {
+                            if (consecutiveVoiceFrames >= 2 || rms > startThreshold * 1.50f) {
                                 inSpeech = true
                                 consecutiveVoiceFrames = 0
                                 consecutiveSilenceFrames = 0
@@ -301,8 +311,7 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                             }
                         } else {
                             consecutiveVoiceFrames = 0
-                            // Track baseline quietly and cap at 240f so fan/AC noise never deafens JANI
-                            ambientRms = (ambientRms * 0.94f + rms * 0.06f).coerceIn(25f, 240f)
+                            ambientRms = (ambientRms * 0.94f + rms * 0.06f).coerceIn(30f, 220f)
                         }
                     } else {
                         speechStream.write(frameCopy)
@@ -324,10 +333,15 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                             preRoll.clear()
 
                             if (voiceFramesCount >= MIN_SPEECH_FRAMES && SpeakerVerifier.isSpeechLike(capturedPcm)) {
-                                _partialTranscript.value = "Processing speech..."
-                                val boostedPcm = normalizePcm16(capturedPcm)
-                                val wav = wrapPcmAsWav(boostedPcm, SAMPLE_RATE, 1, 16)
-                                onAudioUtteranceCallback?.invoke(wav)
+                                val trimmedPcm = SpeakerVerifier.trimSilencePcm(capturedPcm)
+                                if (SpeakerVerifier.isSpeechLike(trimmedPcm)) {
+                                    _partialTranscript.value = "Processing speech..."
+                                    val boostedPcm = normalizePcm16(trimmedPcm)
+                                    val wav = wrapPcmAsWav(boostedPcm, SAMPLE_RATE, 1, 16)
+                                    onAudioUtteranceCallback?.invoke(wav)
+                                } else {
+                                    _partialTranscript.value = ""
+                                }
                             } else {
                                 _partialTranscript.value = ""
                             }
@@ -443,11 +457,18 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
                 noiseSuppressor = NoiseSuppressor.create(sessionId)?.apply { enabled = true }
             }
         }
+        runCatching {
+            if (AcousticEchoCanceler.isAvailable()) {
+                echoCanceler = AcousticEchoCanceler.create(sessionId)?.apply { enabled = true }
+            }
+        }
     }
 
     private fun releaseAudioRecorder() {
         runCatching { noiseSuppressor?.release() }
         noiseSuppressor = null
+        runCatching { echoCanceler?.release() }
+        echoCanceler = null
         runCatching {
             audioRecord?.stop()
             audioRecord?.release()
@@ -465,9 +486,10 @@ class JaniVoiceEngine(context: Context) : TextToSpeech.OnInitListener {
             if (absVal > peakAbs) peakAbs = absVal
             i += 2
         }
-        if (peakAbs < 120 || peakAbs >= 18_000) return pcmBytes
+        // Only boost clear foreground speech, cap gain at 3.5x so ambient room noise is never over-amplified
+        if (peakAbs < 450 || peakAbs >= 16_000) return pcmBytes
 
-        val gain = (20_000f / peakAbs.toFloat()).coerceIn(1f, 8f)
+        val gain = (16_000f / peakAbs.toFloat()).coerceIn(1f, 3.5f)
         val out = ByteArray(pcmBytes.size)
         i = 0
         while (i + 1 < pcmBytes.size) {

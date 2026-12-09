@@ -2,10 +2,16 @@ package com.example.data.system
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.AlarmClock
+import android.provider.MediaStore
 import android.provider.Settings
+import android.view.KeyEvent
 import com.example.data.ai.DeviceActionType
 import com.example.service.GlobalNavAction
 import com.example.service.JaniAccessibilityService
@@ -17,6 +23,9 @@ data class DeviceActionOutcome(
 )
 
 class DeviceActionExecutor(private val context: Context) {
+
+    @Volatile
+    private var torchEnabled: Boolean = false
 
     fun execute(
         actionType: DeviceActionType,
@@ -46,9 +55,17 @@ class DeviceActionExecutor(private val context: Context) {
             }
             DeviceActionType.OPEN_APP -> openApp(cleanTarget, installedApps)
             DeviceActionType.SET_ALARM -> setAlarm(cleanTarget)
+            DeviceActionType.SET_TIMER -> setTimer(cleanTarget)
             DeviceActionType.SEND_SMS -> sendSms(cleanTarget)
+            DeviceActionType.SEND_WHATSAPP -> sendWhatsApp(cleanTarget)
             DeviceActionType.DIAL_NUMBER -> dialNumber(cleanTarget)
             DeviceActionType.SEARCH_WEB -> searchWeb(cleanTarget)
+            DeviceActionType.PLAY_YOUTUBE -> playYouTube(cleanTarget)
+            DeviceActionType.NAVIGATE_TO -> navigateTo(cleanTarget)
+            DeviceActionType.TOGGLE_FLASHLIGHT -> toggleFlashlight(cleanTarget)
+            DeviceActionType.VOLUME_CONTROL -> controlVolume(cleanTarget)
+            DeviceActionType.MEDIA_CONTROL -> controlMedia(cleanTarget)
+            DeviceActionType.OPEN_CAMERA -> openCamera(cleanTarget)
             DeviceActionType.OPEN_SETTINGS -> openSettings(cleanTarget)
             DeviceActionType.GLOBAL_ACTION -> executeGlobalAction(cleanTarget)
         }
@@ -152,9 +169,29 @@ class DeviceActionExecutor(private val context: Context) {
         }
         return try {
             context.startActivity(intent)
-            DeviceActionOutcome(true, String.format("Alarm screen opened for %02d:%02d", hour, minute))
+            DeviceActionOutcome(true, String.format("Alarm set for %02d:%02d", hour, minute))
         } catch (e: Exception) {
             DeviceActionOutcome(false, "No Clock app available to set alarm: ${e.localizedMessage}")
+        }
+    }
+
+    private fun setTimer(spec: String): DeviceActionOutcome {
+        val parts = spec.split("|", limit = 2)
+        val rawSec = parts.getOrNull(0)?.trim()?.filter { it.isDigit() }?.toIntOrNull() ?: 60
+        val seconds = rawSec.coerceIn(1, 86_400)
+        val label = parts.getOrNull(1)?.trim().orEmpty().ifBlank { "JANI Timer" }
+
+        val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, label)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, false)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            DeviceActionOutcome(true, "Timer started for ${seconds}s ($label)")
+        } catch (e: Exception) {
+            DeviceActionOutcome(false, "No Clock app available for timer: ${e.localizedMessage}")
         }
     }
 
@@ -173,6 +210,47 @@ class DeviceActionExecutor(private val context: Context) {
         } catch (e: Exception) {
             DeviceActionOutcome(false, "No SMS app found: ${e.localizedMessage}")
         }
+    }
+
+    private fun sendWhatsApp(spec: String): DeviceActionOutcome {
+        val parts = spec.split("|", limit = 2)
+        val rawRecipient = parts.getOrNull(0)?.trim().orEmpty()
+        val digits = rawRecipient.filter { it.isDigit() }
+        val message = parts.getOrNull(1)?.trim().orEmpty()
+
+        val waPkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull { pkg ->
+            context.packageManager.getLaunchIntentForPackage(pkg) != null
+        }
+
+        if (digits.length >= 7) {
+            val url = "https://wa.me/$digits?text=${Uri.encode(message)}"
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                if (waPkg != null) setPackage(waPkg)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            return try {
+                context.startActivity(intent)
+                DeviceActionOutcome(true, "WhatsApp chat opened for $digits")
+            } catch (e: Exception) {
+                DeviceActionOutcome(false, "Unable to open WhatsApp chat: ${e.localizedMessage}")
+            }
+        }
+
+        if (message.isNotBlank() && waPkg != null) {
+            try {
+                val share = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, message)
+                    setPackage(waPkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(share)
+                return DeviceActionOutcome(true, "WhatsApp message prepared for contact selection")
+            } catch (_: Exception) {
+            }
+        }
+
+        return openApp("WhatsApp", emptyList())
     }
 
     private fun dialNumber(phone: String): DeviceActionOutcome {
@@ -202,6 +280,156 @@ class DeviceActionExecutor(private val context: Context) {
             DeviceActionOutcome(true, "Web search opened: $query")
         } catch (e: Exception) {
             DeviceActionOutcome(false, "No browser available: ${e.localizedMessage}")
+        }
+    }
+
+    private fun playYouTube(query: String): DeviceActionOutcome {
+        val clean = query.trim()
+        val ytPkg = "com.google.android.youtube"
+        val hasYt = context.packageManager.getLaunchIntentForPackage(ytPkg) != null
+        val intent = if (hasYt && clean.isNotEmpty()) {
+            Intent(Intent.ACTION_SEARCH).apply {
+                setPackage(ytPkg)
+                putExtra("query", clean)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("https://www.youtube.com/results?search_query=${Uri.encode(clean)}")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        return try {
+            context.startActivity(intent)
+            DeviceActionOutcome(true, "YouTube search opened: $clean")
+        } catch (e: Exception) {
+            searchWeb("youtube $clean")
+        }
+    }
+
+    private fun navigateTo(destination: String): DeviceActionOutcome {
+        val clean = destination.trim()
+        if (clean.isEmpty()) return openApp("Maps", emptyList())
+        val navIntent = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${Uri.encode(clean)}")).apply {
+            setPackage("com.google.android.apps.maps")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(navIntent)
+            DeviceActionOutcome(true, "Navigation opened for $clean")
+        } catch (_: Exception) {
+            val fallback = Intent(Intent.ACTION_VIEW, Uri.parse("https://maps.google.com/?q=${Uri.encode(clean)}")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            try {
+                context.startActivity(fallback)
+                DeviceActionOutcome(true, "Maps opened for $clean")
+            } catch (e: Exception) {
+                DeviceActionOutcome(false, "Unable to open Maps: ${e.localizedMessage}")
+            }
+        }
+    }
+
+    private fun toggleFlashlight(mode: String): DeviceActionOutcome {
+        return try {
+            val cm = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val isBack = chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+                hasFlash && isBack
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            } ?: return DeviceActionOutcome(false, "No flashlight hardware detected on this device.")
+
+            val targetOn = when (mode.lowercase()) {
+                "on", "true", "enable", "start" -> true
+                "off", "false", "disable", "stop" -> false
+                else -> !torchEnabled
+            }
+            cm.setTorchMode(cameraId, targetOn)
+            torchEnabled = targetOn
+            DeviceActionOutcome(true, if (targetOn) "Flashlight turned ON" else "Flashlight turned OFF")
+        } catch (e: Exception) {
+            DeviceActionOutcome(false, "Unable to control flashlight: ${e.localizedMessage}")
+        }
+    }
+
+    private fun controlVolume(mode: String): DeviceActionOutcome {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val lower = mode.lowercase()
+            when {
+                "mute" in lower && "unmute" !in lower -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, AudioManager.FLAG_SHOW_UI)
+                    DeviceActionOutcome(true, "Media volume muted")
+                }
+                "unmute" in lower -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, AudioManager.FLAG_SHOW_UI)
+                    DeviceActionOutcome(true, "Media volume unmuted")
+                }
+                "max" in lower || "full" in lower -> {
+                    val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    am.setStreamVolume(AudioManager.STREAM_MUSIC, maxVol, AudioManager.FLAG_SHOW_UI)
+                    DeviceActionOutcome(true, "Volume set to maximum")
+                }
+                "down" in lower || "low" in lower || "kam" in lower -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, 0)
+                    DeviceActionOutcome(true, "Volume decreased")
+                }
+                else -> {
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+                    am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, 0)
+                    DeviceActionOutcome(true, "Volume increased")
+                }
+            }
+        } catch (e: Exception) {
+            DeviceActionOutcome(false, "Unable to adjust volume: ${e.localizedMessage}")
+        }
+    }
+
+    private fun controlMedia(command: String): DeviceActionOutcome {
+        return try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            val keyCode = when (command.lowercase()) {
+                "next", "skip", "agla" -> KeyEvent.KEYCODE_MEDIA_NEXT
+                "previous", "prev", "pichla", "back" -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                "pause" -> KeyEvent.KEYCODE_MEDIA_PAUSE
+                "play" -> KeyEvent.KEYCODE_MEDIA_PLAY
+                "stop" -> KeyEvent.KEYCODE_MEDIA_STOP
+                else -> KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+            }
+            val now = SystemClock.uptimeMillis()
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            am.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            DeviceActionOutcome(true, "Media playback command: $command")
+        } catch (e: Exception) {
+            DeviceActionOutcome(false, "Unable to control media: ${e.localizedMessage}")
+        }
+    }
+
+    private fun openCamera(mode: String): DeviceActionOutcome {
+        val action = if (mode.contains("video", ignoreCase = true)) {
+            MediaStore.INTENT_ACTION_VIDEO_CAMERA
+        } else {
+            MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA
+        }
+        val intent = Intent(action).apply {
+            if (mode.contains("selfie", ignoreCase = true) || mode.contains("front", ignoreCase = true)) {
+                putExtra("android.intent.extras.CAMERA_FACING", 1)
+                putExtra("android.intent.extras.LENS_FACING_FRONT", 1)
+                putExtra("android.intent.extra.USE_FRONT_CAMERA", true)
+            }
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(intent)
+            DeviceActionOutcome(true, "Camera opened ($mode)")
+        } catch (e: Exception) {
+            DeviceActionOutcome(false, "No camera app available: ${e.localizedMessage}")
         }
     }
 

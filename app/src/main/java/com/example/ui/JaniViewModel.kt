@@ -360,6 +360,20 @@ class JaniViewModel(
         }
     }
 
+    fun runQuickDeviceAction(actionType: DeviceActionType, target: String) {
+        val outcome = actionExecutor.execute(actionType, target, installedApps.value)
+        if (!outcome.executed) {
+            runtime.setAiError(outcome.summary)
+        } else if (outcome.summary.isNotBlank()) {
+            runtime.setStatusBanner(outcome.summary.uppercase())
+        }
+        if (outcome.summary.isNotBlank()) {
+            viewModelScope.launch {
+                repository.logActivity(currentUserId, outcome.summary, ActivityCategory.SYSTEM)
+            }
+        }
+    }
+
     fun searchWeb(query: String) {
         val outcome = actionExecutor.searchWeb(query)
         viewModelScope.launch {

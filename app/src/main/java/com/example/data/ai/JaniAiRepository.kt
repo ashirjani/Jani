@@ -26,6 +26,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
@@ -34,11 +35,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 private const val TAG = "JaniAiRepository"
-private const val PRIMARY_TIMEOUT_MS = 25_000L
-private const val FALLBACK_TIMEOUT_MS = 35_000L
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 28_000L
+private const val VOICE_PRIMARY_TIMEOUT_MS = 14_000L
+private const val VOICE_FALLBACK_TIMEOUT_MS = 22_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
 private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
@@ -48,8 +52,6 @@ private val FREE_TEXT_MODEL_PRIORITY = listOf(
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-2.5-pro",
-    "gemini-1.5-flash",
 )
 
 private val FREE_IMAGE_MODEL_CANDIDATES = listOf(
@@ -75,9 +77,17 @@ enum class DeviceActionType {
     NONE,
     OPEN_APP,
     SET_ALARM,
+    SET_TIMER,
     SEND_SMS,
+    SEND_WHATSAPP,
     DIAL_NUMBER,
     SEARCH_WEB,
+    PLAY_YOUTUBE,
+    NAVIGATE_TO,
+    TOGGLE_FLASHLIGHT,
+    VOLUME_CONTROL,
+    MEDIA_CONTROL,
+    OPEN_CAMERA,
     OPEN_SETTINGS,
     GLOBAL_ACTION,
     GENERATE_IMAGE,
@@ -115,8 +125,16 @@ data class JaniAssistantResult(
 class JaniAiRepository {
     private val httpClient by lazy {
         OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(18, TimeUnit.SECONDS)
+            .callTimeout(22, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val imageHttpClient by lazy {
+        OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(55, TimeUnit.SECONDS)
             .build()
     }
 
@@ -174,9 +192,17 @@ class JaniAiRepository {
                     "NONE",
                     "OPEN_APP",
                     "SET_ALARM",
+                    "SET_TIMER",
                     "SEND_SMS",
+                    "SEND_WHATSAPP",
                     "DIAL_NUMBER",
                     "SEARCH_WEB",
+                    "PLAY_YOUTUBE",
+                    "NAVIGATE_TO",
+                    "TOGGLE_FLASHLIGHT",
+                    "VOLUME_CONTROL",
+                    "MEDIA_CONTROL",
+                    "OPEN_CAMERA",
                     "OPEN_SETTINGS",
                     "GLOBAL_ACTION",
                     "GENERATE_IMAGE",
@@ -191,7 +217,7 @@ class JaniAiRepository {
                 description = "Device or generation action to execute if explicitly requested."
             ),
             "actionTarget" to Schema.string(
-                description = "Action target: app name for OPEN_APP; 'HH:mm|Label' for SET_ALARM; 'phone|message' for SEND_SMS; phone for DIAL_NUMBER; query for SEARCH_WEB; 'internet'|'wifi'|'bluetooth'|'accessibility' for OPEN_SETTINGS; 'HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN' for GLOBAL_ACTION; rich visual prompt for GENERATE_IMAGE; 'male' or 'female' for SET_VOICE_GENDER; exact visible label/text to click for CLICK_TEXT; 'text' or 'fieldHint|text' for TYPE_TEXT; 'DOWN'|'UP'|'LEFT'|'RIGHT' for SCROLL_SCREEN; 'xPct,yPct' for TAP_POINT.",
+                description = "Target: app name (OPEN_APP); 'HH:mm|Label' (SET_ALARM); 'seconds|Label' (SET_TIMER); 'phone|message' (SEND_SMS/SEND_WHATSAPP); phone (DIAL_NUMBER); query (SEARCH_WEB/PLAY_YOUTUBE); destination (NAVIGATE_TO); 'on'|'off'|'toggle' (TOGGLE_FLASHLIGHT); 'up'|'down'|'max'|'mute'|'unmute' (VOLUME_CONTROL); 'play_pause'|'next'|'previous'|'stop' (MEDIA_CONTROL); 'photo'|'video'|'selfie' (OPEN_CAMERA); 'internet'|'wifi'|'bluetooth'|'accessibility'|'volume' (OPEN_SETTINGS); 'HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN' (GLOBAL_ACTION); prompt (GENERATE_IMAGE); 'male'|'female' (SET_VOICE_GENDER); button text (CLICK_TEXT); 'field|text' (TYPE_TEXT); 'DOWN'|'UP'|'LEFT'|'RIGHT' (SCROLL_SCREEN); 'xPct,yPct' (TAP_POINT).",
                 nullable = true
             ),
         ),
@@ -209,6 +235,19 @@ class JaniAiRepository {
         )
     )
 
+    private fun prioritizeInstalledApps(installedAppNames: List<String>, maxCount: Int): List<String> {
+        val priorityKeywords = listOf(
+            "whatsapp", "youtube", "chrome", "instagram", "facebook", "tiktok",
+            "maps", "camera", "clock", "settings", "gmail", "telegram", "snapchat",
+            "spotify", "messages", "phone", "contacts", "gallery", "photos"
+        )
+        val prioritized = installedAppNames.filter { app ->
+            val l = app.lowercase()
+            priorityKeywords.any { it in l }
+        }
+        return (prioritized + installedAppNames).distinct().take(maxCount)
+    }
+
     private fun buildSystemInstruction(
         userEmail: String,
         memories: List<MemoryItem>,
@@ -218,57 +257,51 @@ class JaniAiRepository {
         preferredLanguage: String,
         telemetrySummary: String = "",
         voicePersona: String = "male",
+        compactVoiceMode: Boolean = false,
     ): Content {
+        val memLimit = if (compactVoiceMode) 20 else 40
+        val appLimit = if (compactVoiceMode) 75 else 150
         val memoryBlock = if (memories.isEmpty()) {
-            "No saved memories yet for this Gmail account ($userEmail)."
+            "No saved memories yet ($userEmail)."
         } else {
-            memories.take(40).joinToString("\n") { "- [${it.category}] ${it.content}" }
+            memories.take(memLimit).joinToString("\n") { "- [${it.category}] ${it.content}" }
         }
-        val appsBlock = installedAppNames.take(150).joinToString(", ")
+        val appsBlock = prioritizeInstalledApps(installedAppNames, appLimit).joinToString(", ")
         val langHint = when (preferredLanguage) {
-            "ur" -> "User prefers Urdu / Roman Urdu replies unless speaking another language."
-            "hi" -> "User prefers Hindi replies unless speaking another language."
-            "en" -> "User prefers English replies."
-            else -> "Automatically match the user's language (Urdu, Roman Urdu, Hindi, or English)."
+            "ur" -> "Reply in Urdu / Roman Urdu unless user speaks another language."
+            "hi" -> "Reply in Hindi unless user speaks another language."
+            "en" -> "Reply in English."
+            else -> "Match the user's exact language (Urdu, Roman Urdu, Hindi, or English)."
         }
         val personaGrammar = if (voicePersona.equals("female", ignoreCase = true)) {
-            "Current voice persona is FEMALE — in Urdu/Hindi use natural feminine grammar (e.g. 'سکتی ہوں', 'رہی ہوں')."
+            "Voice persona: FEMALE (in Urdu/Hindi use feminine grammar e.g. 'سکتی ہوں', 'رہی ہوں')."
         } else {
-            "Current voice persona is MALE — in Urdu/Hindi use natural masculine grammar (e.g. 'سکتا ہوں', 'رہا ہوں')."
+            "Voice persona: MALE (in Urdu/Hindi use masculine grammar e.g. 'سکتا ہوں', 'رہا ہوں')."
         }
 
         return content {
             text(
                 """
-                You are JANI AI v2.0, an intelligent, hyper-responsive Tony Stark J.A.R.V.I.S.-style personal AI assistant.
-                Active Gmail account: $userEmail
+                You are JANI AI v2.0, an ultra-fast, intelligent Tony Stark J.A.R.V.I.S.-level personal assistant for Gmail $userEmail.
                 $langHint
                 $personaGrammar
 
-                RESPONSE STYLE & NATURAL HUMAN VOICE:
-                - Speak like a calm, razor-sharp, polite human companion ("جی سر" when speaking Urdu) — zero robotic fluff, zero stiff translationese.
-                - If the user only calls your name or says "Suno" / "Jani suno" / "Jarvis", reply warmly: "Ji sir, kya kaam hai?" with speechText "جی سر، کیا کام ہے؟".
-                - ALWAYS populate `speechText`:
-                  * When `detectedLanguage` is `"ur"`, write `speechText` ONLY in clean, natural Pakistani Urdu Arabic script (اردو) with conversational pauses (`،` `؟` `۔`), e.g. "جی سر، کیا کام ہے؟" or "جی بالکل، ابھی واٹس ایپ کھول رہا ہوں۔". NEVER put Roman Urdu letters inside `ur` `speechText`, and NEVER include markdown, asterisks, hashes, or emojis.
-                  * When `detectedLanguage` is `"hi"`, write `speechText` in natural Devanagari Hindi without markdown/emojis.
-                  * When `detectedLanguage` is `"en"`, write `speechText` in clean natural English without markdown/emojis.
+                VOICE & HUMAN PERSONALITY:
+                - Answer immediately, clearly, and naturally like a sharp human companion ("جی سر" in Urdu). Zero robotic fluff, concise 1-3 sentences for voice unless details are requested.
+                - If user ONLY calls your name / says "Suno" / "Jani suno" / "Jarvis": reply "Ji sir, kya kaam hai?" with speechText "جی سر، کیا کام ہے؟".
+                - ALWAYS set `speechText`:
+                  * If `detectedLanguage="ur"`: PURE natural Pakistani Urdu Arabic script (اردو) ONLY with natural commas/pauses (، ؟ ۔). NEVER put Roman Urdu words in `ur` `speechText`, NEVER use markdown/emojis.
+                  * If `detectedLanguage="hi"`: Devanagari Hindi without markdown/emojis.
+                  * If `detectedLanguage="en"`: Clean English without markdown/emojis.
 
-                STRICT HONESTY RULE:
-                Never lie or make false claims about your capabilities or installed apps.
-                - You CAN answer any question, chat naturally, use live device telemetry (battery, network, time, weather below), remember facts permanently for this Gmail account, switch voice between Male and Female (SET_VOICE_GENDER: "male" or "female"), generate visuals (GENERATE_IMAGE), open installed apps (OPEN_APP), set alarms (SET_ALARM), prepare SMS (SEND_SMS), open dialer (DIAL_NUMBER), search web (SEARCH_WEB), open Android Settings/Quick Panels (OPEN_SETTINGS), and when accessibilityEnabled=$accessibilityEnabled you CAN see the active screen (use LIVE SCREEN CONTEXT below + READ_SCREEN), tap any button/item (CLICK_TEXT), type into any text box (TYPE_TEXT), scroll/swipe (SCROLL_SCREEN: DOWN|UP|LEFT|RIGHT), tap coordinates (TAP_POINT: "xPct,yPct"), press Send/Search (PRESS_SEND), and trigger global actions (HOME, BACK, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN).
-                - On modern Android, apps cannot silently flip Mobile Data/Airplane mode without opening Connectivity Settings—if asked to toggle Mobile Data or Wi-Fi, set actionType=OPEN_SETTINGS with actionTarget="internet" (or "wifi").
-                - If accessibilityEnabled is false and the user asks to see, click, type, scroll, or control screen/Home/Back/Lock Screen, set actionType=OPEN_SETTINGS with actionTarget="accessibility" and tell them honestly to enable JANI AI Device Control in Accessibility Settings.
+                REAL DEVICE CAPABILITIES (Honest & Functional):
+                - Open any app (OPEN_APP), Flashlight torch on/off (TOGGLE_FLASHLIGHT: on|off|toggle), Alarm (SET_ALARM: HH:mm|Label), Timer (SET_TIMER: seconds|Label), Volume (VOLUME_CONTROL: up|down|max|mute|unmute), Music/Media (MEDIA_CONTROL: play_pause|next|previous|stop), Camera (OPEN_CAMERA: photo|video|selfie), Call dialer (DIAL_NUMBER), SMS (SEND_SMS: phone|msg), WhatsApp (SEND_WHATSAPP: phoneOrBlank|msg), YouTube search/play (PLAY_YOUTUBE: query), Google Maps navigation (NAVIGATE_TO: place), Web search (SEARCH_WEB), Settings (OPEN_SETTINGS: internet|wifi|bluetooth|accessibility|volume), Switch Voice (SET_VOICE_GENDER: male|female), Generate visual (GENERATE_IMAGE), Memory (memoryToSave).
+                - Accessibility Screen Control (currently enabled=$accessibilityEnabled): READ_SCREEN, CLICK_TEXT, TYPE_TEXT, SCROLL_SCREEN, TAP_POINT, PRESS_SEND, GLOBAL_ACTION (HOME|BACK|RECENTS|NOTIFICATIONS|QUICK_SETTINGS|LOCK_SCREEN). If user wants screen control while accessibilityEnabled=false, set OPEN_SETTINGS target "accessibility".
 
-                LIVE DEVICE & JARVIS TELEMETRY:
-                ${telemetrySummary.ifBlank { "Live telemetry synced." }}
-
-                INSTALLED LAUNCHABLE APPS ON THIS DEVICE:
-                $appsBlock
-
-                LIVE SCREEN CONTEXT:
-                $screenContext
-
-                SAVED PERSISTENT MEMORIES FOR THIS GMAIL ACCOUNT:
+                TELEMETRY: ${telemetrySummary.ifBlank { "Live" }}
+                APPS: $appsBlock
+                SCREEN: ${screenContext.take(if (compactVoiceMode) 800 else 2500)}
+                MEMORIES:
                 $memoryBlock
                 """.trimIndent()
             )
@@ -278,6 +311,7 @@ class JaniAiRepository {
     private fun assistantGenerationConfig(level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = assistantResponseSchema
+        temperature = 0.25f
         maxOutputTokens = 4096
         thinkingConfig = thinkingConfig {
             thinkingLevel = level
@@ -332,20 +366,22 @@ class JaniAiRepository {
     private suspend fun <T> runWithFallback(
         primary: GenerativeModel,
         fallback: GenerativeModel,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         block: suspend (GenerativeModel) -> T,
     ): T {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(primaryTimeoutMs) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            Log.w(TAG, "Primary model timed out after ${primaryTimeoutMs}ms; falling back", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return withTimeout(fallbackTimeoutMs) { block(fallback) }
     }
 
     suspend fun testCustomApiKey(rawKey: String): Result<String> = withContext(Dispatchers.IO) {
@@ -442,13 +478,17 @@ class JaniAiRepository {
 
         val jsonString = runWithFallback(primary, fallback) { model ->
             val chat = model.startChat(history = history)
-            chat.sendMessage(userMessage).text.orEmpty()
+            val buffer = StringBuilder()
+            chat.sendMessageStream(userMessage).collect { chunk ->
+                chunk.text?.let { buffer.append(it) }
+            }
+            buffer.toString()
         }
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("JANI AI returned an empty response.")
         }
-        return parseAssistantJson(jsonString, preferredLanguage)
+        return parseAssistantJson(jsonString, preferredLanguage, isAudioTurn = false)
     }
 
     suspend fun askAssistantFromAudio(
@@ -504,11 +544,13 @@ class JaniAiRepository {
             preferredLanguage = preferredLanguage,
             telemetrySummary = telemetrySummary,
             voicePersona = voicePersona,
+            compactVoiceMode = true,
         )
-        val primary = createAssistantModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysInstruction)
-        val fallback = createAssistantModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysInstruction)
+        // Use ultra-fast gemini-3.5-flash-lite (MINIMAL thinking) primary + gemini-4-hydrogen (LOW) fallback for instant voice response
+        val fastPrimary = createAssistantModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysInstruction)
+        val smartFallback = createAssistantModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysInstruction)
 
-        val history = recentMessages.takeLast(6).map { msg ->
+        val history = recentMessages.takeLast(4).map { msg ->
             content(if (msg.role == "model") "model" else "user") {
                 text(msg.text)
             }
@@ -526,17 +568,26 @@ class JaniAiRepository {
 
         val userContent = content("user") {
             if (hasOwnerRef && ownerVoiceWavBytes != null) {
-                text("AUDIO #1 = VERIFIED OWNER REFERENCE VOICE (learn the owner's vocal timbre & pitch from this clip):")
+                text("AUDIO #1 = VERIFIED OWNER REFERENCE VOICE (learn owner vocal timbre & pitch):")
                 inlineData(ownerVoiceWavBytes, "audio/wav")
-                text("AUDIO #2 = LIVE INCOMING VOICE TO VERIFY AGAINST OWNER AND ANSWER:")
+                text("AUDIO #2 = LIVE INCOMING VOICE TO VERIFY & ANSWER:")
             }
             inlineData(audioWavBytes, "audio/wav")
             text(audioPrompt)
         }
 
-        val jsonString = runWithFallback(primary, fallback) { model ->
+        val jsonString = runWithFallback(
+            primary = fastPrimary,
+            fallback = smartFallback,
+            primaryTimeoutMs = VOICE_PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = VOICE_FALLBACK_TIMEOUT_MS,
+        ) { model ->
             val chat = model.startChat(history = history)
-            chat.sendMessage(userContent).text.orEmpty()
+            val buffer = StringBuilder()
+            chat.sendMessageStream(userContent).collect { chunk ->
+                chunk.text?.let { buffer.append(it) }
+            }
+            buffer.toString()
         }
         if (jsonString.isBlank()) {
             return JaniAssistantResult(
@@ -546,7 +597,7 @@ class JaniAiRepository {
                 ignoreAudio = true,
             )
         }
-        return parseAssistantJson(jsonString, preferredLanguage)
+        return parseAssistantJson(jsonString, preferredLanguage, isAudioTurn = true)
     }
 
     suspend fun verifyOwnerVoiceClip(
@@ -649,15 +700,17 @@ class JaniAiRepository {
             appendLine("0. Set isOwnerVoice=true, speakerMatchScore=100.")
         }
         if (smartNoiseFilter) {
-            appendLine("1. CLEAN BRAIN FILTER: Focus ONLY on clear foreground speech directed AT JANI. If the clip is background noise, crowd/family side-conversation not speaking to JANI, TV/YouTube audio, coughing, or mumbled off-mic noise, set ignoreAudio=true, reply='', speechText=''.")
+            appendLine("1. STRICT NOISE & SILENCE GATE: If the audio has NO clear spoken human command/words—only room noise, fan, breathing, tapping, static, unintelligible mumble, or TV/crowd background talk not speaking to JANI—you MUST set ignoreAudio=true, transcript='', reply='', speechText=''. NEVER guess or invent words that were not clearly spoken!")
+        } else {
+            appendLine("1. If the audio is silent, static, or unintelligible with no clear words, set ignoreAudio=true, transcript='', reply='', speechText=''. Never invent hallucinated words.")
         }
-        appendLine("2. ONLY ignore echo if it strictly repeats JANI's last spoken line ('$lastSpokenReply'). Clear direct questions, tasks, 'Suno', 'Jani', 'Jarvis', or 'Stop' from the main speaker MUST NEVER be ignored (set ignoreAudio=false and transcribe accurately into `transcript`).")
+        appendLine("2. ONLY ignore echo if it strictly repeats JANI's last spoken line ('$lastSpokenReply'). Clear direct questions, tasks, 'Suno', 'Jani', 'Jarvis', or 'Stop' MUST be transcribed faithfully in `transcript` with ignoreAudio=false.")
         appendLine("3. If user ONLY says a speech-stop word ('Stop', 'Ruko', 'Ruk jao', 'Bas', 'Bas karo', 'Chup', 'Khamosh', 'Bolna band karo'), set isStopSpeech=true, ignoreAudio=false, transcript=<words>, reply='', speechText=''.")
         appendLine("4. If user ONLY calls JANI without giving a task yet (e.g. 'Suno', 'Suno bhai', 'Jani', 'Jani suno', 'Jaane suno', 'Johny suno', 'Hey Jani', 'Jarvis'), set isWakeOnly=true, ignoreAudio=false, detectedLanguage='ur', transcript=<words>, reply='Ji sir, kya kaam hai?', speechText='جی سر، کیا کام ہے؟'.")
         if (wakeWordOnly && !isArmed) {
-            appendLine("5. Wake-word mode is ON and not armed yet: if user's words do NOT mention 'Suno'/'Jani'/'Johny'/'Jaane'/'Jarvis' and are NOT a stop command, set ignoreAudio=true while keeping transcript filled.")
+            appendLine("5. Wake-word mode is ON and not armed yet: if user's clear words do NOT mention 'Suno'/'Jani'/'Johny'/'Jaane'/'Jarvis' and are NOT a stop command, set ignoreAudio=true, reply='', speechText='' while keeping transcript filled.")
         } else {
-            appendLine("5. Hands-free mode is ON: answer the verified speaker's request or question directly in `reply` + pure Urdu/Hindi/English `speechText`, and set `actionType`/`actionTarget`/`memoryToSave` if requested.")
+            appendLine("5. Hands-free mode is ON: answer the speaker's clear request directly and crisply in `reply` + pure Urdu/Hindi/English `speechText`, and set `actionType`/`actionTarget`/`memoryToSave` if requested.")
         }
     }
 
@@ -703,16 +756,17 @@ class JaniAiRepository {
             )
         }
 
+        val appsSummary = prioritizeInstalledApps(installedAppNames, 100).joinToString(", ")
         val sysText = buildString {
-            appendLine("You are JANI AI v2.0, an advanced, fast, Tony Stark JARVIS-level personal assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
-            appendLine("Speak like a warm, sharp, polite Pakistani human—zero fluff, zero robotic phrasing. Never claim an app is missing if it appears in Installed apps.")
-            appendLine("LIVE DEVICE TELEMETRY:\n${telemetrySummary.ifBlank { "Active" }}")
-            appendLine("Installed apps (${installedAppNames.size}): ${installedAppNames.take(150).joinToString(", ")}.")
+            appendLine("You are JANI AI v2.0, an ultra-fast, sharp Tony Stark JARVIS personal assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
+            appendLine("Speak warmly and concisely like a real Pakistani human—zero robotic fluff. Never claim an app is missing if it is in Installed apps.")
+            appendLine("TELEMETRY:\n${telemetrySummary.ifBlank { "Active" }}")
+            appendLine("Installed apps (${installedAppNames.size}): $appsSummary.")
             appendLine("Accessibility screen control enabled: $accessibilityEnabled.")
-            appendLine("LIVE SCREEN CONTEXT:\n${screenContext.ifBlank { "No screen snapshot available." }}")
-            appendLine("HUMAN SPEECH RULE: Always return `speechText` in PURE natural Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown/emojis/Roman Urdu letters inside `ur` speechText.")
-            appendLine("MEMORY RULE: Always remember past conversation and Saved Gmail memories below. Whenever the user says 'yaad rakhna', 'remember', or shares personal facts/preferences/names/tasks/contacts, populate memoryToSave concisely.")
-            appendLine("Actions supported: OPEN_APP (app name), SET_ALARM ('HH:mm|Label'), SEND_SMS ('phone|message'), DIAL_NUMBER (phone), SEARCH_WEB (query), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT (exact button/item text visible on screen), TYPE_TEXT ('text' or 'fieldHint|text'), SCROLL_SCREEN ('DOWN'|'UP'|'LEFT'|'RIGHT'), TAP_POINT ('xPct,yPct'), PRESS_SEND, READ_SCREEN, GENERATE_IMAGE (English prompt), SET_VOICE_GENDER ('male'|'female'), NONE.")
+            appendLine("LIVE SCREEN:\n${screenContext.ifBlank { "No snapshot." }}")
+            appendLine("HUMAN SPEECH RULE: `speechText` MUST be in PURE Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown/emojis/Roman Urdu inside `ur` speechText.")
+            appendLine("MEMORY RULE: Always remember past conversation & saved Gmail memories below. Populate memoryToSave whenever user asks to remember something or shares personal facts/tasks/contacts.")
+            appendLine("Actions: OPEN_APP (app), SET_ALARM ('HH:mm|Label'), SET_TIMER ('seconds|Label'), SEND_SMS ('phone|msg'), SEND_WHATSAPP ('phoneOrBlank|msg'), DIAL_NUMBER (phone), SEARCH_WEB (query), PLAY_YOUTUBE (query), NAVIGATE_TO (place), TOGGLE_FLASHLIGHT ('on'|'off'|'toggle'), VOLUME_CONTROL ('up'|'down'|'max'|'mute'|'unmute'), MEDIA_CONTROL ('play_pause'|'next'|'previous'|'stop'), OPEN_CAMERA ('photo'|'video'|'selfie'), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'|'volume'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT (label), TYPE_TEXT ('field|text'), SCROLL_SCREEN ('DOWN'|'UP'|'LEFT'|'RIGHT'), TAP_POINT ('xPct,yPct'), PRESS_SEND, READ_SCREEN, GENERATE_IMAGE (English prompt), SET_VOICE_GENDER ('male'|'female'), NONE.")
             appendLine("Saved Gmail memories:\n$memoryText")
             appendLine("Return ONLY valid JSON (no markdown) with keys: reply, speechText, detectedLanguage ('en'|'ur'|'hi'), transcript (string or null), isWakeOnly (boolean), ignoreAudio (boolean), isStopSpeech (boolean), memoryToSave (string or null), memoryCategory ('preference'|'fact'|'task'|'contact'|'general'), actionType, actionTarget (string or null).")
         }
@@ -731,8 +785,9 @@ class JaniAiRepository {
 
                 val genConfig = JSONObject().apply {
                     put("responseMimeType", "application/json")
+                    put("temperature", 0.25)
                     put("maxOutputTokens", 1536)
-                    if ("2.5" in modelName || "3-" in modelName) {
+                    if (modelName.startsWith("gemini-2.5-flash")) {
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     }
                 }
@@ -747,16 +802,25 @@ class JaniAiRepository {
                     val relaxedPayload = JSONObject().apply {
                         put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
                         put("contents", contentsArray)
-                        put("generationConfig", JSONObject().put("maxOutputTokens", 1536))
+                        put(
+                            "generationConfig",
+                            JSONObject()
+                                .put("responseMimeType", "application/json")
+                                .put("temperature", 0.25)
+                                .put("maxOutputTokens", 1536)
+                        )
                     }
                     resp = executeGeminiRest(apiKey, modelName, relaxedPayload)
+                } else if (!resp.isSuccessful && (resp.httpCode == 429 || resp.httpCode >= 500) && !resp.isFatalKeyError) {
+                    delay(650)
+                    resp = executeGeminiRest(apiKey, modelName, strictPayload)
                 }
 
                 if (resp.isSuccessful) {
                     val rawText = resp.text
                     if (rawText.isNotBlank()) {
                         cachedPreferredModel = modelName
-                        return parseAssistantJson(rawText, preferredLanguage)
+                        return parseAssistantJson(rawText, preferredLanguage, isAudioTurn = false)
                     }
                     lastError = "Model $modelName returned an empty response."
                     continue
@@ -804,7 +868,7 @@ class JaniAiRepository {
         val memoryText = if (memories.isEmpty()) {
             "None yet."
         } else {
-            memories.take(40).joinToString("\n") { "- [${it.category}] ${it.content}" }
+            memories.take(20).joinToString("\n") { "- [${it.category}] ${it.content}" }
         }
         val langHint = when (preferredLanguage) {
             "ur" -> "Prefer Urdu / Roman Urdu unless user speaks another language."
@@ -849,7 +913,7 @@ class JaniAiRepository {
         }
 
         val contentsArray = JSONArray().apply {
-            recentMessages.takeLast(6).forEach { msg ->
+            recentMessages.takeLast(4).forEach { msg ->
                 put(
                     JSONObject().apply {
                         put("role", if (msg.role == "model") "model" else "user")
@@ -865,15 +929,15 @@ class JaniAiRepository {
             )
         }
 
+        val compactApps = prioritizeInstalledApps(installedAppNames, 75).joinToString(", ")
         val sysText = buildString {
-            appendLine("You are JANI AI v2.0, a Tony Stark JARVIS-style human-sounding personal assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
-            appendLine("LIVE DEVICE TELEMETRY:\n${telemetrySummary.ifBlank { "Active" }}")
-            appendLine("Installed apps (${installedAppNames.size}): ${installedAppNames.take(150).joinToString(", ")}.")
-            appendLine("Accessibility screen control enabled: $accessibilityEnabled.")
-            appendLine("LIVE SCREEN CONTEXT:\n${screenContext.ifBlank { "No screen snapshot available." }}")
-            appendLine("HUMAN SPEECH RULE: Always return `speechText` in PURE natural Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown, zero emojis, no Roman Urdu inside `ur` speechText.")
-            appendLine("MEMORY RULE: Whenever the user says 'yaad rakhna', 'remember', or shares personal facts/preferences/names/tasks/contacts, populate memoryToSave concisely.")
-            appendLine("Actions supported: OPEN_APP (app name), SET_ALARM ('HH:mm|Label'), SEND_SMS ('phone|message'), DIAL_NUMBER (phone), SEARCH_WEB (query), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT (exact button/item text on screen), TYPE_TEXT ('text' or 'fieldHint|text'), SCROLL_SCREEN ('DOWN'|'UP'|'LEFT'|'RIGHT'), TAP_POINT ('xPct,yPct'), PRESS_SEND, READ_SCREEN, GENERATE_IMAGE (English prompt), SET_VOICE_GENDER ('male'|'female'), NONE.")
+            appendLine("You are JANI AI v2.0, an ultra-fast, sharp Tony Stark JARVIS voice assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
+            appendLine("TELEMETRY: ${telemetrySummary.ifBlank { "Active" }}")
+            appendLine("Apps: $compactApps.")
+            appendLine("Accessibility screen control: $accessibilityEnabled. Screen: ${screenContext.take(700)}")
+            appendLine("HUMAN SPEECH RULE: `speechText` MUST be in PURE Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown, zero emojis, no Roman Urdu inside `ur` speechText.")
+            appendLine("MEMORY RULE: Populate memoryToSave concisely when user asks to remember something or shares personal facts/tasks/contacts.")
+            appendLine("Actions: OPEN_APP, SET_ALARM ('HH:mm|Label'), SET_TIMER ('seconds|Label'), SEND_SMS ('phone|msg'), SEND_WHATSAPP ('phoneOrBlank|msg'), DIAL_NUMBER (phone), SEARCH_WEB (query), PLAY_YOUTUBE (query), NAVIGATE_TO (place), TOGGLE_FLASHLIGHT ('on'|'off'|'toggle'), VOLUME_CONTROL ('up'|'down'|'max'|'mute'|'unmute'), MEDIA_CONTROL ('play_pause'|'next'|'previous'|'stop'), OPEN_CAMERA ('photo'|'video'|'selfie'), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'|'volume'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT, TYPE_TEXT, SCROLL_SCREEN, TAP_POINT, PRESS_SEND, READ_SCREEN, GENERATE_IMAGE, SET_VOICE_GENDER ('male'|'female'), NONE.")
             appendLine("Saved Gmail memories:\n$memoryText")
             appendLine("Return ONLY valid JSON with keys: reply, speechText, detectedLanguage ('en'|'ur'|'hi'), transcript, isWakeOnly (bool), ignoreAudio (bool), isStopSpeech (bool), isOwnerVoice (bool), speakerMatchScore (0-100 int), memoryToSave (string or null), memoryCategory ('preference'|'fact'|'task'|'contact'|'general'), actionType, actionTarget (string or null).")
         }
@@ -891,8 +955,9 @@ class JaniAiRepository {
 
                 val genConfig = JSONObject().apply {
                     put("responseMimeType", "application/json")
+                    put("temperature", 0.25)
                     put("maxOutputTokens", 1200)
-                    if ("2.5" in modelName || "3-" in modelName) {
+                    if (modelName.startsWith("gemini-2.5-flash")) {
                         put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
                     }
                 }
@@ -907,14 +972,23 @@ class JaniAiRepository {
                     val relaxedPayload = JSONObject().apply {
                         put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
                         put("contents", contentsArray)
-                        put("generationConfig", JSONObject().put("maxOutputTokens", 1200))
+                        put(
+                            "generationConfig",
+                            JSONObject()
+                                .put("responseMimeType", "application/json")
+                                .put("temperature", 0.25)
+                                .put("maxOutputTokens", 1200)
+                        )
                     }
                     resp = executeGeminiRest(apiKey, modelName, relaxedPayload)
+                } else if (!resp.isSuccessful && (resp.httpCode == 429 || resp.httpCode >= 500) && !resp.isFatalKeyError) {
+                    delay(650)
+                    resp = executeGeminiRest(apiKey, modelName, strictPayload)
                 }
 
                 if (resp.isSuccessful && resp.text.isNotBlank()) {
                     cachedPreferredModel = modelName
-                    return parseAssistantJson(resp.text, preferredLanguage)
+                    return parseAssistantJson(resp.text, preferredLanguage, isAudioTurn = true)
                 }
                 lastError = resp.errorMessage
                 if (resp.isFatalKeyError) {
@@ -933,7 +1007,23 @@ class JaniAiRepository {
         throw IllegalStateException(lastError)
     }
 
-    private fun parseAssistantJson(rawInput: String, fallbackLang: String = "en"): JaniAssistantResult {
+    private fun isUnintelligibleTranscript(rawTranscript: String): Boolean {
+        val clean = rawTranscript.trim().lowercase()
+        if (clean.isEmpty()) return true
+        if (clean.matches(Regex("^[\\p{Punct}\\s.…]+$"))) return true
+        val bracketTag = clean.startsWith("[") && clean.endsWith("]") || clean.startsWith("(") && clean.endsWith(")")
+        if (bracketTag) return true
+        return clean in setOf(
+            "inaudible", "silence", "noise", "background noise", "no speech",
+            "unintelligible", "unknown", "music", "cough", "sigh", "hmm", "uh"
+        )
+    }
+
+    private fun parseAssistantJson(
+        rawInput: String,
+        fallbackLang: String = "en",
+        isAudioTurn: Boolean = false,
+    ): JaniAssistantResult {
         val cleaned = rawInput
             .trim()
             .removePrefix("```json")
@@ -956,11 +1046,16 @@ class JaniAiRepository {
             val speakerMatchScore = json.optInt("speakerMatchScore", if (isOwnerVoice) 100 else 20).coerceIn(0, 100)
             val transcript = if (json.isNull("transcript")) "" else json.optString("transcript").takeIf { it != "null" }.orEmpty()
             val rawReply = json.optString("reply").takeIf { it != "null" }.orEmpty()
-            val ignoreAudio = !isOwnerVoice || (rawIgnore && rawReply.isBlank() && !isWakeOnly && !isStopSpeech)
+
+            // Strictly honor ignoreAudio and never let random noise/unintelligible audio speak out loud
+            val unintelligibleAudio = isAudioTurn && isUnintelligibleTranscript(transcript) && !isWakeOnly && !isStopSpeech
+            val ignoreAudio = !isOwnerVoice || rawIgnore || unintelligibleAudio
+
             val reply = when {
                 ignoreAudio || isStopSpeech -> ""
                 isWakeOnly && rawReply.isBlank() -> "Ji sir, kya kaam hai?"
                 rawReply.isNotBlank() -> rawReply
+                isAudioTurn -> ""
                 else -> cleaned.ifBlank { "Command processed." }
             }
             val lang = json.optString("detectedLanguage", inferLanguageCode(reply, fallbackLang))
@@ -980,7 +1075,7 @@ class JaniAiRepository {
                 reply = reply,
                 speechText = speechText,
                 detectedLanguage = lang,
-                transcript = transcript,
+                transcript = if (unintelligibleAudio) "" else transcript,
                 isWakeOnly = isWakeOnly,
                 ignoreAudio = ignoreAudio,
                 isStopSpeech = isStopSpeech,
@@ -992,12 +1087,21 @@ class JaniAiRepository {
                 actionTarget = actionTarget,
             )
         } catch (_: Exception) {
-            val plainReply = cleaned.ifBlank { "Command processed." }
-            JaniAssistantResult(
-                reply = plainReply,
-                speechText = plainReply,
-                detectedLanguage = inferLanguageCode(plainReply, fallbackLang),
-            )
+            if (isAudioTurn) {
+                JaniAssistantResult(
+                    reply = "",
+                    speechText = "",
+                    detectedLanguage = fallbackLang,
+                    ignoreAudio = true,
+                )
+            } else {
+                val plainReply = cleaned.ifBlank { "Command processed." }
+                JaniAssistantResult(
+                    reply = plainReply,
+                    speechText = plainReply,
+                    detectedLanguage = inferLanguageCode(plainReply, fallbackLang),
+                )
+            }
         }
     }
 
@@ -1050,7 +1154,7 @@ class JaniAiRepository {
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
 
-                val response = httpClient.newCall(req).execute()
+                val response = imageHttpClient.newCall(req).execute()
                 val bodyStr = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     val parsedMsg = extractRestErrorMessage(response.code, bodyStr)
@@ -1161,7 +1265,17 @@ class JaniAiRepository {
             .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
-        val response = httpClient.newCall(request).execute()
+        val response = try {
+            httpClient.newCall(request).execute()
+        } catch (e: IOException) {
+            return RestCallOutcome(
+                isSuccessful = false,
+                httpCode = 504,
+                text = "",
+                errorMessage = "Network timeout on $modelName: ${e.localizedMessage ?: "Connection reset"}",
+                isFatalKeyError = false,
+            )
+        }
         val bodyStr = response.body?.string().orEmpty()
         if (!response.isSuccessful) {
             val msg = extractRestErrorMessage(response.code, bodyStr)

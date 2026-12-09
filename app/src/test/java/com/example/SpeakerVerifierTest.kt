@@ -106,4 +106,27 @@ class SpeakerVerifierTest {
         assertEquals('F'.code.toByte(), combined[3])
         assertEquals(44 + pcm1.size + pcm2.size, combined.size)
     }
+
+    @Test
+    fun steadyConstantHumRejectedAndSilenceTrimmed() {
+        val flatFanHum = synthesizePcm16(700) { _, t ->
+            320.0 * sin(2.0 * PI * 120.0 * t)
+        }
+        assertFalse(SpeakerVerifier.isSpeechLike(flatFanHum))
+
+        val paddedSpeech = synthesizePcm16(1500) { _, t ->
+            if (t in 0.45..0.95) {
+                val syllabic = if (((t - 0.45) * 6.0).toInt() % 2 == 0) 1.0 else 0.15
+                syllabic * (
+                    4200.0 * sin(2.0 * PI * 145.0 * t) +
+                        2600.0 * sin(2.0 * PI * 430.0 * t)
+                    )
+            } else {
+                0.0
+            }
+        }
+        val trimmed = SpeakerVerifier.trimSilencePcm(paddedSpeech)
+        assertTrue(trimmed.size < (paddedSpeech.size * 7) / 10)
+        assertTrue(SpeakerVerifier.isSpeechLike(trimmed))
+    }
 }

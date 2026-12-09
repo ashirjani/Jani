@@ -86,15 +86,16 @@ object SpeakerVerifier {
     }
 
     /**
-     * Filters out mechanical clicks, flat fan/AC hum, and clipped static on-device
+     * Filters out mechanical clicks, flat fan/AC hum, quiet room noise, and clipped static on-device
      * before sending audio to Gemini.
      */
     fun isSpeechLike(pcmBytes: ByteArray): Boolean {
         val samples = pcmBytesToShorts(pcmBytes)
-        if (samples.size < FRAME_LEN * 3) return false
+        if (samples.size < FRAME_LEN * 4) return false
 
-        val rmsList = mutableListOf<Float>()
-        var vocalLikeFrames = 0
+        val rmsList = ArrayList<Float>(samples.size / HOP_LEN)
+        val zcrList = ArrayList<Float>(samples.size / HOP_LEN)
+        var peakRms = 0f
         var offset = 0
         while (offset + FRAME_LEN <= samples.size) {
             var sumSq = 0.0
@@ -110,19 +111,72 @@ object SpeakerVerifier {
             }
             val rms = sqrt(sumSq / FRAME_LEN).toFloat()
             val zcr = zeroCrossings.toFloat() / FRAME_LEN.toFloat()
+            if (rms > peakRms) peakRms = rms
             rmsList.add(rms)
-            if (rms >= 130f && zcr in 0.01f..0.34f) {
-                vocalLikeFrames++
-            }
+            zcrList.add(zcr)
             offset += HOP_LEN
         }
-        if (rmsList.size < 4 || vocalLikeFrames < 2) return false
+        if (rmsList.size < 5 || peakRms < 280f) return false
+
+        val activeGate = max(210f, peakRms * 0.24f)
+        var vocalLikeFrames = 0
+        for (idx in rmsList.indices) {
+            if (rmsList[idx] >= activeGate && zcrList[idx] in 0.012f..0.30f) {
+                vocalLikeFrames++
+            }
+        }
+        if (vocalLikeFrames < 4) return false
 
         val sorted = rmsList.sorted()
         val medianRms = sorted[sorted.size / 2].coerceAtLeast(1f)
         val p90Rms = sorted[(sorted.size * 9) / 10]
-        // Steady noise (fan/wind) has near-constant amplitude; human speech modulates cleanly
-        return p90Rms / medianRms >= 1.25f || vocalLikeFrames >= 6
+        // Steady noise (fan/wind) has near-constant amplitude; clear human speech modulates dynamically
+        return (p90Rms / medianRms >= 1.28f) || vocalLikeFrames >= 8
+    }
+
+    /**
+     * Trims leading & trailing dead air so audio uploads are smaller and free of silence hallucinations.
+     */
+    fun trimSilencePcm(pcmBytes: ByteArray): ByteArray {
+        val samples = pcmBytesToShorts(pcmBytes)
+        if (samples.size < FRAME_LEN * 4) return pcmBytes
+
+        val frameRms = FloatArray((samples.size - FRAME_LEN) / HOP_LEN + 1)
+        var peakRms = 0f
+        for (f in frameRms.indices) {
+            val offset = f * HOP_LEN
+            var sumSq = 0.0
+            for (i in offset until offset + FRAME_LEN) {
+                val s = samples[i].toDouble()
+                sumSq += s * s
+            }
+            val rms = sqrt(sumSq / FRAME_LEN).toFloat()
+            frameRms[f] = rms
+            if (rms > peakRms) peakRms = rms
+        }
+        if (peakRms < 180f) return pcmBytes
+
+        val gate = max(160f, peakRms * 0.16f)
+        val firstActive = frameRms.indexOfFirst { it >= gate }
+        val lastActive = frameRms.indexOfLast { it >= gate }
+        if (firstActive < 0 || lastActive < firstActive) return pcmBytes
+
+        // Keep 6 frames (~60-120ms) pre/post margin so initial consonants aren't clipped
+        val startFrame = (firstActive - 8).coerceAtLeast(0)
+        val endFrame = (lastActive + 8).coerceAtMost(frameRms.lastIndex)
+        val startByte = (startFrame * HOP_LEN * 2).coerceIn(0, pcmBytes.size)
+        val endByte = ((endFrame * HOP_LEN + FRAME_LEN) * 2).coerceIn(startByte, pcmBytes.size)
+        return if (endByte - startByte >= FRAME_LEN * 4) {
+            pcmBytes.copyOfRange(startByte, endByte)
+        } else {
+            pcmBytes
+        }
+    }
+
+    fun trimSilenceWav(wavBytes: ByteArray): ByteArray {
+        val pcm = stripWavHeader(wavBytes)
+        val trimmed = trimSilencePcm(pcm)
+        return wrapPcmAsWav(trimmed)
     }
 
     fun extractProfileFromWav(wavBytes: ByteArray): SpeakerProfile? =

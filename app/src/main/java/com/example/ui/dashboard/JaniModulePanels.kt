@@ -39,9 +39,11 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Image
@@ -51,11 +53,14 @@ import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.ViewCarousel
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
@@ -98,6 +103,7 @@ import com.example.data.model.MemoryItem
 import com.example.data.prefs.JaniSettingsState
 import com.example.data.system.InstalledAppInfo
 import com.example.core.VoiceVerifyUiState
+import com.example.data.ai.DeviceActionType
 import com.example.ui.ApiKeyTestState
 import com.example.ui.ImageGenUiState
 import com.example.ui.PickedFileItem
@@ -359,6 +365,7 @@ fun SystemControlPanel(
     onRequestLocation: () -> Unit,
     onOpenSettingsPanel: (String) -> Unit,
     onGlobalAction: (String) -> Unit,
+    onQuickDeviceAction: (DeviceActionType, String) -> Unit = { _, _ -> },
     onLaunchApp: (InstalledAppInfo) -> Unit,
     onToggleService: (Boolean) -> Unit,
     onRefreshApps: () -> Unit,
@@ -399,11 +406,16 @@ fun SystemControlPanel(
             }
         }
 
-        HoloPanel(title = "Device Controls & Panels") {
+        HoloPanel(title = "Device Controls & Assistant Tools") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                ControlChip(Icons.Default.FlashlightOn, "Torch On/Off") { onQuickDeviceAction(DeviceActionType.TOGGLE_FLASHLIGHT, "toggle") }
+                ControlChip(Icons.Default.CameraAlt, "Camera") { onQuickDeviceAction(DeviceActionType.OPEN_CAMERA, "photo") }
+                ControlChip(Icons.Default.Timer, "Timer 1m") { onQuickDeviceAction(DeviceActionType.SET_TIMER, "60|JANI Timer") }
+                ControlChip(Icons.Default.VolumeUp, "Vol +") { onQuickDeviceAction(DeviceActionType.VOLUME_CONTROL, "up") }
+                ControlChip(Icons.Default.PlayArrow, "Play/Pause") { onQuickDeviceAction(DeviceActionType.MEDIA_CONTROL, "play_pause") }
                 ControlChip(Icons.Default.Wifi, "Mobile Data / Wi-Fi") { onOpenSettingsPanel("internet") }
                 ControlChip(Icons.Default.Bluetooth, "Bluetooth") { onOpenSettingsPanel("bluetooth") }
                 ControlChip(Icons.Default.Settings, "All Settings") { onOpenSettingsPanel("settings") }

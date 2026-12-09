@@ -742,6 +742,7 @@ private fun ActiveModuleBody(
                 onRequestLocation = onRequestLocation,
                 onOpenSettingsPanel = { viewModel.openSettingsPanel(it) },
                 onGlobalAction = { viewModel.runGlobalAction(it) },
+                onQuickDeviceAction = { act, tgt -> viewModel.runQuickDeviceAction(act, tgt) },
                 onLaunchApp = { viewModel.openDeviceApp(it) },
                 onToggleService = onToggleService,
                 onRefreshApps = { viewModel.refreshInstalledApps() },
