@@ -159,13 +159,14 @@ class DeviceTelemetryProvider(private val context: Context) {
     fun getInstalledLaunchableApps(): List<InstalledAppInfo> {
         val pm = context.packageManager
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val flags = PackageManager.MATCH_ALL.toLong()
         val resolveList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(flags))
         } else {
             @Suppress("DEPRECATION")
-            pm.queryIntentActivities(intent, 0)
+            pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
         }
-        return resolveList
+        val apps = resolveList
             .mapNotNull { info ->
                 val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
                 if (pkg == context.packageName) return@mapNotNull null
@@ -173,6 +174,33 @@ class DeviceTelemetryProvider(private val context: Context) {
                 if (label.isEmpty()) return@mapNotNull null
                 InstalledAppInfo(label = label, packageName = pkg)
             }
+            .toMutableList()
+
+        val knownPackages = listOf(
+            "com.whatsapp" to "WhatsApp",
+            "com.whatsapp.w4b" to "WhatsApp Business",
+            "com.google.android.youtube" to "YouTube",
+            "com.android.chrome" to "Chrome",
+            "com.instagram.android" to "Instagram",
+            "com.facebook.katana" to "Facebook",
+            "com.zhiliaoapp.musically" to "TikTok",
+            "com.snapchat.android" to "Snapchat",
+            "org.telegram.messenger" to "Telegram",
+            "com.google.android.gm" to "Gmail",
+            "com.google.android.apps.maps" to "Maps",
+            "com.android.settings" to "Settings",
+        )
+        for ((pkg, fallbackLabel) in knownPackages) {
+            if (apps.none { it.packageName == pkg } && pm.getLaunchIntentForPackage(pkg) != null) {
+                val realLabel = runCatching {
+                    val ai = pm.getApplicationInfo(pkg, 0)
+                    pm.getApplicationLabel(ai).toString().trim()
+                }.getOrDefault(fallbackLabel).ifBlank { fallbackLabel }
+                apps.add(InstalledAppInfo(label = realLabel, packageName = pkg))
+            }
+        }
+
+        return apps
             .distinctBy { it.packageName }
             .sortedBy { it.label.lowercase() }
     }

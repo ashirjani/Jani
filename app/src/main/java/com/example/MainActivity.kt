@@ -17,22 +17,17 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.JaniAssistantRuntime
 import com.example.core.configureAppCheck
-import com.example.data.ai.JaniAiRepository
-import com.example.data.firestore.JaniRepository
-import com.example.data.prefs.JaniPreferences
-import com.example.data.system.DeviceActionExecutor
 import com.example.data.system.DeviceTelemetryProvider
 import com.example.service.JaniAssistantService
 import com.example.ui.JaniViewModel
 import com.example.ui.auth.AuthScreen
 import com.example.ui.dashboard.JaniDashboardScreen
 import com.example.ui.theme.JaniAiTheme
-import com.example.voice.JaniVoiceEngine
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -41,6 +36,7 @@ class MainActivity : ComponentActivity() {
         // STEP 1: Configure App Check with launch intent before any UI or Firebase operations
         configureAppCheck(this, intent)
 
+        applyLockScreenMode(true)
         enableEdgeToEdge()
         val openVoiceFromNotification = intent?.action == JaniAssistantService.ACTION_OPEN_VOICE
 
@@ -109,15 +105,10 @@ private fun JaniAppRoot(
                         val app = checkNotNull(this[APPLICATION_KEY]) {
                             "APPLICATION_KEY missing from CreationExtras"
                         }
-                        val dbId = app.getString(R.string.firestore_database_id)
-                        val db = FirebaseFirestore.getInstance(dbId)
+                        val runtime = JaniAssistantRuntime.get(app)
                         JaniViewModel(
-                            repository = JaniRepository(db),
-                            aiRepository = JaniAiRepository(),
-                            preferences = JaniPreferences(app),
+                            runtime = runtime,
                             telemetryProvider = DeviceTelemetryProvider(app),
-                            actionExecutor = DeviceActionExecutor(app),
-                            voiceEngine = JaniVoiceEngine(app),
                             currentUserId = uid,
                             userEmail = email,
                             userDisplayName = displayName,

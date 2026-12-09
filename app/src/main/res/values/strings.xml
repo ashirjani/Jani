@@ -7,7 +7,7 @@
     <string name="jani_core_subtitle">Your Personal AI Assistant</string>
     <string name="jani_core_motto">Always Here... Always Active...</string>
     <string name="accessibility_service_label">JANI AI Device Control</string>
-    <string name="accessibility_service_description">Allows JANI AI to perform user-triggered global navigation actions such as Home, Back, Recents, Notifications, Quick Settings, and Lock Screen when requested by voice or tap.</string>
+    <string name="accessibility_service_description">Allows JANI AI to inspect visible screen text/UI elements and perform user-triggered actions such as tapping buttons, typing text, scrolling, Home, Back, Recents, Notifications, and Lock Screen across apps when requested by voice or command.</string>
     <string name="notification_channel_name">JANI AI Active Assistant</string>
     <string name="notification_channel_desc">Keeps JANI AI voice and command monitoring active until you stop it.</string>
 </resources>

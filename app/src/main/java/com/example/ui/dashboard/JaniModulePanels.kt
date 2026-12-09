@@ -48,11 +48,13 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.ViewCarousel
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
@@ -95,6 +97,8 @@ import com.example.data.model.MemoryCategory
 import com.example.data.model.MemoryItem
 import com.example.data.prefs.JaniSettingsState
 import com.example.data.system.InstalledAppInfo
+import com.example.core.VoiceVerifyUiState
+import com.example.ui.ApiKeyTestState
 import com.example.ui.ImageGenUiState
 import com.example.ui.PickedFileItem
 import com.example.ui.ToolUiState
@@ -756,10 +760,21 @@ fun SettingsPanel(
     userDisplayName: String,
     userPhotoUrl: String?,
     settings: JaniSettingsState,
+    apiKeyTestState: ApiKeyTestState = ApiKeyTestState.Idle,
+    voiceVerifyState: VoiceVerifyUiState = VoiceVerifyUiState.Idle,
     onSaveApiKey: (String) -> Unit,
+    onTestApiKey: (String) -> Unit = {},
     onToggleAutoSpeak: (Boolean) -> Unit,
     onToggleLockScreen: (Boolean) -> Unit,
     onTogglePersistentService: (Boolean) -> Unit,
+    onToggleWakeWordOnly: (Boolean) -> Unit = {},
+    onToggleVoiceVerification: (Boolean) -> Unit = {},
+    onToggleSmartNoiseFilter: (Boolean) -> Unit = {},
+    onStartVoiceEnrollment: () -> Unit = {},
+    onTestVoiceMatch: () -> Unit = {},
+    onClearOwnerVoice: () -> Unit = {},
+    onDismissVoiceVerify: () -> Unit = {},
+    onSelectVoiceGender: (String) -> Unit = {},
     onSelectLanguage: (String) -> Unit,
     onSignOut: () -> Unit,
 ) {
@@ -821,12 +836,194 @@ fun SettingsPanel(
             )
         }
 
-        HoloPanel(title = "Gemini AI Connection & Optional Personal API Key") {
+        HoloPanel(title = "Voice Verify Lock & Clean Brain") {
+            val isBusy = voiceVerifyState is VoiceVerifyUiState.RecordingStep ||
+                voiceVerifyState is VoiceVerifyUiState.Processing
+            val statusColor = when {
+                settings.ownerVoiceEnrolled && settings.voiceVerificationEnabled -> PulseGreen
+                settings.ownerVoiceEnrolled -> HudCyan
+                else -> WarningAmber
+            }
+            val statusText = when {
+                settings.ownerVoiceEnrolled && settings.voiceVerificationEnabled ->
+                    "VERIFIED OWNER LOCK ACTIVE — Sirf aapki aawaz accept hogi"
+                settings.ownerVoiceEnrolled ->
+                    "VOICE ENROLLED (LOCK OFF) — Toggle switch ON karein"
+                else ->
+                    "VOICE NOT VERIFIED YET — Apni aawaz enroll karein"
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(DeepPanel)
+                    .border(1.dp, statusColor.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            ) {
+                Icon(Icons.Default.VerifiedUser, contentDescription = null, tint = statusColor, modifier = Modifier.size(18.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = statusColor,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            Spacer(Modifier.height(6.dp))
+            SettingToggleRow(
+                label = "Verify My Voice Only (Owner Lock)",
+                checked = settings.voiceVerificationEnabled,
+                onCheckedChange = onToggleVoiceVerification
+            )
+            SettingToggleRow(
+                label = "Clean Brain (Ignore Noise & Side Talk)",
+                checked = settings.smartNoiseFilterEnabled,
+                onCheckedChange = onToggleSmartNoiseFilter
+            )
+            Text(
+                text = "Clean Brain pankha/TV shor aur paas logon ki aapas ki baatein ignore karta hai. Owner Lock on karne par sirf aapki verified aawaz ka jawab milta hai.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+
+            when (voiceVerifyState) {
+                is VoiceVerifyUiState.Idle -> {}
+                is VoiceVerifyUiState.RecordingStep -> {
+                    Spacer(Modifier.height(8.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DeepPanel)
+                            .border(1.5.dp, HudCyan, RoundedCornerShape(10.dp))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = PulseGreen, strokeWidth = 2.5.dp)
+                            Text(
+                                text = "Recording Sample ${voiceVerifyState.step}/${voiceVerifyState.totalSteps} — Ab bolein:",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = PulseGreen,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Text(
+                            text = voiceVerifyState.phraseToSpeak,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = NeonIce,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                is VoiceVerifyUiState.Processing -> {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = HudCyan, strokeWidth = 2.dp)
+                        Text(voiceVerifyState.label, color = NeonIce, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                is VoiceVerifyUiState.Success -> {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(PulseGreen.copy(alpha = 0.12f))
+                            .border(1.dp, PulseGreen, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = voiceVerifyState.message,
+                            color = PulseGreen,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismissVoiceVerify) {
+                            Text("OK", color = NeonIce)
+                        }
+                    }
+                }
+                is VoiceVerifyUiState.Error -> {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(DangerRed.copy(alpha = 0.14f))
+                            .border(1.dp, DangerRed, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = voiceVerifyState.message,
+                            color = DangerRed,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismissVoiceVerify) {
+                            Text("OK", color = TextPrimary)
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onStartVoiceEnrollment,
+                    enabled = !isBusy,
+                    colors = ButtonDefaults.buttonColors(containerColor = HudCyan, contentColor = VoidBlack),
+                    modifier = Modifier.weight(1f).testTag("enroll_voice_button")
+                ) {
+                    Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (settings.ownerVoiceEnrolled) "Re-Enroll Voice" else "Verify & Enroll Voice")
+                }
+                if (settings.ownerVoiceEnrolled) {
+                    OutlinedButton(
+                        onClick = onTestVoiceMatch,
+                        enabled = !isBusy,
+                        modifier = Modifier.testTag("test_voice_button")
+                    ) {
+                        Text("Test Voice", color = HudCyan)
+                    }
+                }
+            }
+            if (settings.ownerVoiceEnrolled) {
+                TextButton(
+                    onClick = onClearOwnerVoice,
+                    enabled = !isBusy,
+                    modifier = Modifier.testTag("clear_voice_button")
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, tint = DangerRed, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Remove Enrolled Voiceprint", color = DangerRed)
+                }
+            }
+        }
+
+        HoloPanel(title = "Gemini AI Connection & Free API Key") {
             Text(
                 text = if (settings.customApiKey.isBlank()) {
-                    "Active Mode: Built-in Gemini via Firebase AI Logic (zero key setup required)."
+                    "Active Mode: Built-in Firebase AI Logic. Paste a free Google AI Studio key below for direct APK usage."
                 } else {
-                    "Active Mode: Using your custom Gemini API key."
+                    "Active Mode: Free Google AI Studio API Key (auto-selects working Gemini Flash models)."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = PulseGreen
@@ -835,8 +1032,9 @@ fun SettingsPanel(
             OutlinedTextField(
                 value = apiKeyDraft,
                 onValueChange = { apiKeyDraft = it },
-                label = { Text("Optional Personal Gemini API Key") },
-                placeholder = { Text("Leave blank to use built-in Gemini AI") },
+                label = { Text("Free Gemini API Key (aistudio.google.com)") },
+                placeholder = { Text("Paste AIza... key here") },
+                singleLine = true,
                 visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
                     IconButton(onClick = { revealKey = !revealKey }) {
@@ -850,19 +1048,47 @@ fun SettingsPanel(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { onSaveApiKey(apiKeyDraft) },
+                    enabled = apiKeyTestState !is ApiKeyTestState.Testing,
                     colors = ButtonDefaults.buttonColors(containerColor = HudCyan, contentColor = VoidBlack),
                     modifier = Modifier.weight(1f).testTag("save_api_key_button")
                 ) {
-                    Text("Save Key")
+                    Text("Save & Verify")
                 }
                 OutlinedButton(
+                    onClick = { onTestApiKey(apiKeyDraft) },
+                    enabled = apiKeyDraft.isNotBlank() && apiKeyTestState !is ApiKeyTestState.Testing,
+                    modifier = Modifier.weight(1f).testTag("test_api_key_button")
+                ) {
+                    Text("Test Key", color = HudCyan)
+                }
+            }
+            if (settings.customApiKey.isNotBlank() || apiKeyDraft.isNotBlank()) {
+                Spacer(Modifier.height(4.dp))
+                TextButton(
                     onClick = {
                         apiKeyDraft = ""
                         onSaveApiKey("")
-                    },
-                    modifier = Modifier.weight(1f)
+                    }
                 ) {
-                    Text("Use Built-in AI", color = TextPrimary)
+                    Text("Clear Key & Use Built-in AI", color = TextSecondary)
+                }
+            }
+            when (apiKeyTestState) {
+                is ApiKeyTestState.Idle -> {}
+                is ApiKeyTestState.Testing -> {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), color = HudCyan, strokeWidth = 2.dp)
+                        Text("Checking available free Gemini models...", color = NeonIce, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                is ApiKeyTestState.Success -> {
+                    Spacer(Modifier.height(6.dp))
+                    Text(apiKeyTestState.message, color = PulseGreen, style = MaterialTheme.typography.labelMedium)
+                }
+                is ApiKeyTestState.Error -> {
+                    Spacer(Modifier.height(6.dp))
+                    Text(apiKeyTestState.message, color = DangerRed, style = MaterialTheme.typography.labelMedium)
                 }
             }
         }
@@ -870,7 +1096,25 @@ fun SettingsPanel(
         HoloPanel(title = "Voice, Lock Screen & Language") {
             SettingToggleRow("Auto-Speak Replies (TTS)", settings.voiceAutoSpeak, onToggleAutoSpeak)
             SettingToggleRow("Lock Screen Quick Reply Mode", settings.lockScreenMode, onToggleLockScreen)
-            SettingToggleRow("Always-Active Background Service", settings.persistentServiceEnabled, onTogglePersistentService)
+            SettingToggleRow("Always-Active Background Listening", settings.persistentServiceEnabled, onTogglePersistentService)
+            SettingToggleRow("Require 'Jani Suno' Wake Word Only", settings.wakeWordOnly, onToggleWakeWordOnly)
+            Text(
+                text = "Silent zero-beep 24/7 mic: Saying 'Suno' or 'Jani suno' activates JANI and replies 'Ji sir, kya kaam hai?'. Say 'Stop' anytime to pause speech without turning off the mic.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+            Text("Voice Persona (Say 'Female voice' or 'Male voice')", style = MaterialTheme.typography.bodyMedium, color = NeonIce)
+            Spacer(Modifier.height(4.dp))
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("male" to "Male Voice", "female" to "Female Voice").forEach { (code, label) ->
+                    FilterChip(
+                        selected = settings.voiceGender.equals(code, ignoreCase = true),
+                        onClick = { onSelectVoiceGender(code) },
+                        label = { Text(label) }
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
             Text("Language Engine", style = MaterialTheme.typography.bodyMedium, color = NeonIce)
             Spacer(Modifier.height(4.dp))

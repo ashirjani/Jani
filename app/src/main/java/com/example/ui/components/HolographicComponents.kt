@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.SettingsInputAntenna
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
@@ -850,6 +851,8 @@ private fun QuickActionButton(
 @Composable
 fun HolographicWaveformBar(
     isListening: Boolean,
+    continuousMode: Boolean = false,
+    isArmed: Boolean = false,
     isSpeaking: Boolean,
     isProcessing: Boolean,
     rmsLevel: Float,
@@ -865,6 +868,7 @@ fun HolographicWaveformBar(
         animationSpec = infiniteRepeatable(tween(1400, easing = LinearEasing), RepeatMode.Restart),
         label = "wave_phase"
     )
+    val micActive = isListening || continuousMode
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -879,8 +883,8 @@ fun HolographicWaveformBar(
         ) {
             WaveBars(
                 phase = phase,
-                amplitude = if (isListening) (0.35f + rmsLevel * 0.65f) else if (isSpeaking || isProcessing) 0.55f else 0.18f,
-                color = if (isListening) PulseGreen else HudCyan,
+                amplitude = if (isListening) (0.35f + rmsLevel * 0.65f) else if (continuousMode || isSpeaking || isProcessing) 0.45f else 0.18f,
+                color = if (micActive) PulseGreen else HudCyan,
                 modifier = Modifier
                     .weight(1f)
                     .height(38.dp)
@@ -894,21 +898,21 @@ fun HolographicWaveformBar(
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
-                            if (isListening) listOf(PulseGreen, HudCyan) else listOf(HudCyan, HudBlue)
+                            if (micActive) listOf(PulseGreen, HudCyan) else listOf(HudCyan, HudBlue)
                         )
                     )
                     .border(2.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-                    .clickable(onClick = if (isSpeaking) onStopSpeechClick else onMicClick)
+                    .clickable(onClick = if (isSpeaking && !continuousMode) onStopSpeechClick else onMicClick)
                     .testTag("voice_mic_button"),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = when {
+                        micActive -> Icons.Default.MicOff
                         isSpeaking -> Icons.Default.Stop
-                        isListening -> Icons.Default.MicOff
                         else -> Icons.Default.Mic
                     },
-                    contentDescription = if (isListening) "Stop Listening" else "Start Voice Command",
+                    contentDescription = if (micActive) "Stop Continuous Listening" else "Start Always-On Voice Mode",
                     tint = VoidBlack,
                     modifier = Modifier.size(28.dp)
                 )
@@ -918,8 +922,8 @@ fun HolographicWaveformBar(
 
             WaveBars(
                 phase = phase + 1.2f,
-                amplitude = if (isListening) (0.35f + rmsLevel * 0.65f) else if (isSpeaking || isProcessing) 0.55f else 0.18f,
-                color = if (isListening) PulseGreen else HudCyan,
+                amplitude = if (isListening) (0.35f + rmsLevel * 0.65f) else if (continuousMode || isSpeaking || isProcessing) 0.45f else 0.18f,
+                color = if (micActive) PulseGreen else HudCyan,
                 modifier = Modifier
                     .weight(1f)
                     .height(38.dp)
@@ -932,7 +936,7 @@ fun HolographicWaveformBar(
             modifier = Modifier
                 .clip(HexBannerShape)
                 .background(DeepPanel)
-                .border(1.dp, if (isListening) PulseGreen else HudCyanDim, HexBannerShape)
+                .border(1.dp, if (micActive) PulseGreen else HudCyanDim, HexBannerShape)
                 .padding(horizontal = 22.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -941,12 +945,15 @@ fun HolographicWaveformBar(
                 modifier = Modifier
                     .size(8.dp)
                     .clip(CircleShape)
-                    .background(if (isListening) PulseGreen else if (isProcessing) WarningAmber else HudCyan)
+                    .background(if (micActive) PulseGreen else if (isProcessing) WarningAmber else HudCyan)
             )
             Text(
                 text = when {
+                    isArmed && isSpeaking -> "Ji sir, kya kaam hai?"
+                    isSpeaking -> "Speaking (Say 'Stop' to pause)..."
+                    isArmed -> "Ji sir, kya kaam hai? • Listening..."
+                    continuousMode -> "Always Listening • No Beep (Tap to Stop)"
                     isListening -> "Listening..."
-                    isSpeaking -> "Speaking..."
                     else -> statusBanner
                 },
                 style = MaterialTheme.typography.labelMedium,
@@ -985,3 +992,93 @@ private fun WaveBars(
         }
     }
 }
+
+@Composable
+fun VoiceGenderTogglePill(
+    voiceGender: String,
+    onSelectGender: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isFemale = voiceGender.equals("female", ignoreCase = true)
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(DeepPanel)
+            .border(1.dp, HudCyanDim, RoundedCornerShape(14.dp))
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        listOf("male" to "Male", "female" to "Female").forEach { (key, label) ->
+            val selected = (key == "female") == isFemale
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(if (selected) HudCyan else Color.Transparent)
+                    .clickable { onSelectGender(key) }
+                    .testTag("voice_gender_${key}_chip")
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) VoidBlack else TextSecondary,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun VoiceVerifyBadgeChip(
+    isEnrolled: Boolean,
+    lockEnabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val active = isEnrolled && lockEnabled
+    val borderColor = when {
+        active -> PulseGreen
+        isEnrolled -> HudCyan
+        else -> WarningAmber
+    }
+    val textColor = when {
+        active -> PulseGreen
+        isEnrolled -> NeonIce
+        else -> WarningAmber
+    }
+    val label = when {
+        active -> "Owner Lock"
+        isEnrolled -> "Voice Ready"
+        else -> "Verify Voice"
+    }
+    Row(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(14.dp))
+            .background(DeepPanel)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .testTag("hud_voice_verify_chip")
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.VerifiedUser,
+            contentDescription = "Voice Verification Status",
+            tint = borderColor,
+            modifier = Modifier.size(14.dp)
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+

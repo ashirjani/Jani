@@ -27,6 +27,23 @@ class DeviceActionExecutor(private val context: Context) {
         return when (actionType) {
             DeviceActionType.NONE -> DeviceActionOutcome(true, "")
             DeviceActionType.GENERATE_IMAGE -> DeviceActionOutcome(true, "Generating image: $cleanTarget")
+            DeviceActionType.SET_VOICE_GENDER -> DeviceActionOutcome(true, "Voice switched to ${cleanTarget.uppercase()}")
+            DeviceActionType.READ_SCREEN -> readScreenOutcome()
+            DeviceActionType.CLICK_TEXT -> requireAccessibilityAction("Click '$cleanTarget'") {
+                JaniAccessibilityService.clickByText(cleanTarget)
+            }
+            DeviceActionType.TYPE_TEXT -> requireAccessibilityAction("Type text") {
+                JaniAccessibilityService.typeText(cleanTarget)
+            }
+            DeviceActionType.SCROLL_SCREEN -> requireAccessibilityAction("Scroll $cleanTarget") {
+                JaniAccessibilityService.scroll(cleanTarget)
+            }
+            DeviceActionType.TAP_POINT -> requireAccessibilityAction("Tap screen ($cleanTarget)") {
+                JaniAccessibilityService.tapAtPercent(cleanTarget)
+            }
+            DeviceActionType.PRESS_SEND -> requireAccessibilityAction("Press Send/Submit") {
+                JaniAccessibilityService.pressSendOrSubmit()
+            }
             DeviceActionType.OPEN_APP -> openApp(cleanTarget, installedApps)
             DeviceActionType.SET_ALARM -> setAlarm(cleanTarget)
             DeviceActionType.SEND_SMS -> sendSms(cleanTarget)
@@ -37,12 +54,73 @@ class DeviceActionExecutor(private val context: Context) {
         }
     }
 
+    private fun readScreenOutcome(): DeviceActionOutcome {
+        if (!JaniAccessibilityService.isConnected.value) {
+            openSettings("accessibility")
+            return DeviceActionOutcome(
+                executed = false,
+                summary = "Enable JANI AI Device Control in Accessibility Settings so JANI can see and control your screen.",
+                requiresAccessibilitySetup = true,
+            )
+        }
+        return DeviceActionOutcome(true, "Inspected active screen.")
+    }
+
+    private fun requireAccessibilityAction(label: String, block: () -> Boolean): DeviceActionOutcome {
+        if (!JaniAccessibilityService.isConnected.value) {
+            openSettings("accessibility")
+            return DeviceActionOutcome(
+                executed = false,
+                summary = "Enable JANI AI Device Control in Accessibility Settings to run: $label",
+                requiresAccessibilitySetup = true,
+            )
+        }
+        val ok = block()
+        return if (ok) {
+            DeviceActionOutcome(true, label)
+        } else {
+            DeviceActionOutcome(false, "Could not find or perform '$label' on the current screen.")
+        }
+    }
+
     private fun openApp(query: String, installedApps: List<InstalledAppInfo>): DeviceActionOutcome {
         if (query.isBlank()) return DeviceActionOutcome(false, "No app name specified.")
-        val normalized = query.lowercase()
+        val normalized = query.lowercase().replace(Regex("[\\s'._-]+"), "")
+
+        val directPackageAliases = mapOf(
+            "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "whatsappbusiness" to listOf("com.whatsapp.w4b", "com.whatsapp"),
+            "واٹسایپ" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "youtube" to listOf("com.google.android.youtube"),
+            "یوٹیوب" to listOf("com.google.android.youtube"),
+            "chrome" to listOf("com.android.chrome"),
+            "instagram" to listOf("com.instagram.android"),
+            "facebook" to listOf("com.facebook.katana", "com.facebook.lite"),
+            "tiktok" to listOf("com.zhiliaoapp.musically", "com.ss.android.ugc.trill"),
+            "telegram" to listOf("org.telegram.messenger"),
+            "gmail" to listOf("com.google.android.gm"),
+            "maps" to listOf("com.google.android.apps.maps"),
+            "settings" to listOf("com.android.settings"),
+        )
+
+        directPackageAliases[normalized]?.forEach { pkg ->
+            val launch = context.packageManager.getLaunchIntentForPackage(pkg)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (launch != null) {
+                return try {
+                    context.startActivity(launch)
+                    DeviceActionOutcome(true, "Opened $query")
+                } catch (_: Exception) {
+                    DeviceActionOutcome(false, "Failed to open $query.")
+                }
+            }
+        }
+
         val match = installedApps.firstOrNull { it.label.equals(query, ignoreCase = true) }
-            ?: installedApps.firstOrNull { it.label.lowercase().contains(normalized) }
-            ?: installedApps.firstOrNull { normalized.contains(it.label.lowercase()) }
+            ?: installedApps.firstOrNull { it.label.lowercase().replace(Regex("[\\s'._-]+"), "") == normalized }
+            ?: installedApps.firstOrNull { it.label.lowercase().contains(query.lowercase()) }
+            ?: installedApps.firstOrNull { query.lowercase().contains(it.label.lowercase()) }
+            ?: installedApps.firstOrNull { it.packageName.lowercase().contains(normalized) }
         if (match == null) {
             return DeviceActionOutcome(false, "App '$query' was not found on this device.")
         }

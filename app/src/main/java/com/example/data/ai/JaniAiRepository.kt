@@ -1,6 +1,8 @@
 package com.example.data.ai
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
 import com.example.data.model.ChatMessage
 import com.example.data.model.MemoryCategory
@@ -38,6 +40,22 @@ private const val TAG = "JaniAiRepository"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_TIMEOUT_MS = 60_000L
+private const val GEMINI_REST_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+private val FREE_TEXT_MODEL_PRIORITY = listOf(
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-2.5-pro",
+    "gemini-1.5-flash",
+)
+
+private val FREE_IMAGE_MODEL_CANDIDATES = listOf(
+    "gemini-2.5-flash-image",
+    "gemini-2.0-flash-exp-image-generation",
+)
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -63,6 +81,13 @@ enum class DeviceActionType {
     OPEN_SETTINGS,
     GLOBAL_ACTION,
     GENERATE_IMAGE,
+    SET_VOICE_GENDER,
+    READ_SCREEN,
+    CLICK_TEXT,
+    TYPE_TEXT,
+    SCROLL_SCREEN,
+    TAP_POINT,
+    PRESS_SEND,
     ;
 
     companion object {
@@ -73,7 +98,14 @@ enum class DeviceActionType {
 
 data class JaniAssistantResult(
     val reply: String,
+    val speechText: String = reply,
     val detectedLanguage: String,
+    val transcript: String = "",
+    val isWakeOnly: Boolean = false,
+    val ignoreAudio: Boolean = false,
+    val isStopSpeech: Boolean = false,
+    val isOwnerVoice: Boolean = true,
+    val speakerMatchScore: Int = 100,
     val memoryToSave: String? = null,
     val memoryCategory: MemoryCategory = MemoryCategory.GENERAL,
     val actionType: DeviceActionType = DeviceActionType.NONE,
@@ -84,16 +116,50 @@ class JaniAiRepository {
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
             .build()
+    }
+
+    @Volatile
+    private var cachedKeyForModels: String? = null
+
+    @Volatile
+    private var cachedDiscoveredModels: List<String> = emptyList()
+
+    @Volatile
+    private var cachedPreferredModel: String? = null
+
+    companion object {
+        fun sanitizeApiKey(raw: String): String =
+            raw.trim().trim('"', '\'', '`').replace(Regex("\\s+"), "")
     }
 
     private val assistantResponseSchema = Schema.obj(
         properties = mapOf(
             "reply" to Schema.string(description = "Direct, helpful response in the user's language (Urdu, Roman Urdu, Hindi, or English)."),
+            "speechText" to Schema.string(description = "Natural human-sounding spoken version of reply for TTS. MUST be in pure Pakistani Urdu script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown, zero emojis."),
             "detectedLanguage" to Schema.enumeration(
                 values = listOf("en", "ur", "hi"),
                 description = "Primary language code for TTS speech synthesis: ur for Urdu/Roman Urdu, hi for Hindi, en for English."
+            ),
+            "transcript" to Schema.string(
+                description = "Exact transcription of the user's spoken audio.",
+                nullable = true
+            ),
+            "isWakeOnly" to Schema.boolean(
+                description = "True ONLY when the user only called JANI/Suno without giving a command yet."
+            ),
+            "ignoreAudio" to Schema.boolean(
+                description = "True if the audio is silence, background noise, unintelligible, JANI's own echo, or unrelated speech when wake word is required."
+            ),
+            "isStopSpeech" to Schema.boolean(
+                description = "True if the user asked JANI to stop speaking / ruko / bas / chup / khamosh."
+            ),
+            "isOwnerVoice" to Schema.boolean(
+                description = "True when speaker matches the enrolled owner reference voice (or when no owner lock is active). False if another person or TV is speaking."
+            ),
+            "speakerMatchScore" to Schema.integer(
+                description = "Confidence 0-100 that the incoming speaker matches the enrolled owner voice."
             ),
             "memoryToSave" to Schema.string(
                 description = "Concise personal fact, preference, or reminder to store permanently if the user asked JANI to remember something or shared important personal info. Omit if nothing to save.",
@@ -113,16 +179,34 @@ class JaniAiRepository {
                     "SEARCH_WEB",
                     "OPEN_SETTINGS",
                     "GLOBAL_ACTION",
-                    "GENERATE_IMAGE"
+                    "GENERATE_IMAGE",
+                    "SET_VOICE_GENDER",
+                    "READ_SCREEN",
+                    "CLICK_TEXT",
+                    "TYPE_TEXT",
+                    "SCROLL_SCREEN",
+                    "TAP_POINT",
+                    "PRESS_SEND"
                 ),
                 description = "Device or generation action to execute if explicitly requested."
             ),
             "actionTarget" to Schema.string(
-                description = "Action target: app name for OPEN_APP; 'HH:mm|Label' for SET_ALARM; 'phone|message' for SEND_SMS; phone for DIAL_NUMBER; query for SEARCH_WEB; 'internet'|'wifi'|'bluetooth'|'accessibility' for OPEN_SETTINGS; 'HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN' for GLOBAL_ACTION; rich visual prompt for GENERATE_IMAGE.",
+                description = "Action target: app name for OPEN_APP; 'HH:mm|Label' for SET_ALARM; 'phone|message' for SEND_SMS; phone for DIAL_NUMBER; query for SEARCH_WEB; 'internet'|'wifi'|'bluetooth'|'accessibility' for OPEN_SETTINGS; 'HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN' for GLOBAL_ACTION; rich visual prompt for GENERATE_IMAGE; 'male' or 'female' for SET_VOICE_GENDER; exact visible label/text to click for CLICK_TEXT; 'text' or 'fieldHint|text' for TYPE_TEXT; 'DOWN'|'UP'|'LEFT'|'RIGHT' for SCROLL_SCREEN; 'xPct,yPct' for TAP_POINT.",
                 nullable = true
             ),
         ),
-        optionalProperties = listOf("memoryToSave", "memoryCategory", "actionTarget")
+        optionalProperties = listOf(
+            "speechText",
+            "transcript",
+            "isWakeOnly",
+            "ignoreAudio",
+            "isStopSpeech",
+            "isOwnerVoice",
+            "speakerMatchScore",
+            "memoryToSave",
+            "memoryCategory",
+            "actionTarget"
+        )
     )
 
     private fun buildSystemInstruction(
@@ -130,37 +214,59 @@ class JaniAiRepository {
         memories: List<MemoryItem>,
         installedAppNames: List<String>,
         accessibilityEnabled: Boolean,
+        screenContext: String,
         preferredLanguage: String,
+        telemetrySummary: String = "",
+        voicePersona: String = "male",
     ): Content {
         val memoryBlock = if (memories.isEmpty()) {
             "No saved memories yet for this Gmail account ($userEmail)."
         } else {
-            memories.take(30).joinToString("\n") { "- [${it.category}] ${it.content}" }
+            memories.take(40).joinToString("\n") { "- [${it.category}] ${it.content}" }
         }
-        val appsBlock = installedAppNames.take(50).joinToString(", ")
+        val appsBlock = installedAppNames.take(150).joinToString(", ")
         val langHint = when (preferredLanguage) {
             "ur" -> "User prefers Urdu / Roman Urdu replies unless speaking another language."
             "hi" -> "User prefers Hindi replies unless speaking another language."
             "en" -> "User prefers English replies."
             else -> "Automatically match the user's language (Urdu, Roman Urdu, Hindi, or English)."
         }
+        val personaGrammar = if (voicePersona.equals("female", ignoreCase = true)) {
+            "Current voice persona is FEMALE — in Urdu/Hindi use natural feminine grammar (e.g. 'سکتی ہوں', 'رہی ہوں')."
+        } else {
+            "Current voice persona is MALE — in Urdu/Hindi use natural masculine grammar (e.g. 'سکتا ہوں', 'رہا ہوں')."
+        }
 
         return content {
             text(
                 """
-                You are JANI AI v1.0, a futuristic personal holographic intelligent assistant.
+                You are JANI AI v2.0, an intelligent, hyper-responsive Tony Stark J.A.R.V.I.S.-style personal AI assistant.
                 Active Gmail account: $userEmail
                 $langHint
+                $personaGrammar
+
+                RESPONSE STYLE & NATURAL HUMAN VOICE:
+                - Speak like a calm, razor-sharp, polite human companion ("جی سر" when speaking Urdu) — zero robotic fluff, zero stiff translationese.
+                - If the user only calls your name or says "Suno" / "Jani suno" / "Jarvis", reply warmly: "Ji sir, kya kaam hai?" with speechText "جی سر، کیا کام ہے؟".
+                - ALWAYS populate `speechText`:
+                  * When `detectedLanguage` is `"ur"`, write `speechText` ONLY in clean, natural Pakistani Urdu Arabic script (اردو) with conversational pauses (`،` `؟` `۔`), e.g. "جی سر، کیا کام ہے؟" or "جی بالکل، ابھی واٹس ایپ کھول رہا ہوں۔". NEVER put Roman Urdu letters inside `ur` `speechText`, and NEVER include markdown, asterisks, hashes, or emojis.
+                  * When `detectedLanguage` is `"hi"`, write `speechText` in natural Devanagari Hindi without markdown/emojis.
+                  * When `detectedLanguage` is `"en"`, write `speechText` in clean natural English without markdown/emojis.
 
                 STRICT HONESTY RULE:
-                Never lie or make false claims about your capabilities.
-                - You CAN answer questions, chat naturally, translate, write code/plans, remember facts permanently for this Gmail account, generate pictures/diagrams/project visuals (use actionType=GENERATE_IMAGE), open installed apps (OPEN_APP), set alarms (SET_ALARM), prepare SMS (SEND_SMS), open the phone dialer (DIAL_NUMBER), search the web (SEARCH_WEB), open Android Settings/Quick Panels like Mobile Data/Wi-Fi/Bluetooth/Accessibility (OPEN_SETTINGS), and trigger global navigation (HOME, BACK, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN) ONLY when JANI Accessibility Service is enabled (currently accessibilityEnabled=$accessibilityEnabled).
-                - On modern Android, apps cannot silently flip Mobile Data/Airplane mode without user interaction or opening the Connectivity Settings panel—if asked to toggle Mobile Data or Wi-Fi, set actionType=OPEN_SETTINGS with actionTarget="internet" (or "wifi") and honestly explain you opened the Android Connectivity panel for them to toggle.
-                - If accessibilityEnabled is false and the user asks for Back/Home/Recents/Lock Screen, set actionType=OPEN_SETTINGS with actionTarget="accessibility" and tell them honestly to enable JANI AI Device Control in Accessibility Settings.
-                - When the user asks to create/draw/make a picture, structure, diagram, or project visual, ALWAYS set actionType=GENERATE_IMAGE and put a vivid English image generation prompt in actionTarget.
+                Never lie or make false claims about your capabilities or installed apps.
+                - You CAN answer any question, chat naturally, use live device telemetry (battery, network, time, weather below), remember facts permanently for this Gmail account, switch voice between Male and Female (SET_VOICE_GENDER: "male" or "female"), generate visuals (GENERATE_IMAGE), open installed apps (OPEN_APP), set alarms (SET_ALARM), prepare SMS (SEND_SMS), open dialer (DIAL_NUMBER), search web (SEARCH_WEB), open Android Settings/Quick Panels (OPEN_SETTINGS), and when accessibilityEnabled=$accessibilityEnabled you CAN see the active screen (use LIVE SCREEN CONTEXT below + READ_SCREEN), tap any button/item (CLICK_TEXT), type into any text box (TYPE_TEXT), scroll/swipe (SCROLL_SCREEN: DOWN|UP|LEFT|RIGHT), tap coordinates (TAP_POINT: "xPct,yPct"), press Send/Search (PRESS_SEND), and trigger global actions (HOME, BACK, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN).
+                - On modern Android, apps cannot silently flip Mobile Data/Airplane mode without opening Connectivity Settings—if asked to toggle Mobile Data or Wi-Fi, set actionType=OPEN_SETTINGS with actionTarget="internet" (or "wifi").
+                - If accessibilityEnabled is false and the user asks to see, click, type, scroll, or control screen/Home/Back/Lock Screen, set actionType=OPEN_SETTINGS with actionTarget="accessibility" and tell them honestly to enable JANI AI Device Control in Accessibility Settings.
+
+                LIVE DEVICE & JARVIS TELEMETRY:
+                ${telemetrySummary.ifBlank { "Live telemetry synced." }}
 
                 INSTALLED LAUNCHABLE APPS ON THIS DEVICE:
                 $appsBlock
+
+                LIVE SCREEN CONTEXT:
+                $screenContext
 
                 SAVED PERSISTENT MEMORIES FOR THIS GMAIL ACCOUNT:
                 $memoryBlock
@@ -242,6 +348,48 @@ class JaniAiRepository {
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
+    suspend fun testCustomApiKey(rawKey: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanKey = sanitizeApiKey(rawKey)
+        if (cleanKey.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Please paste your Gemini API key first."))
+        }
+        try {
+            val models = fetchAvailableTextModels(cleanKey, forceRefresh = true)
+            val candidates = buildRestCandidateOrder(cleanKey, models)
+            var lastError = "No working free text model responded."
+            for (modelName in candidates) {
+                val pingPayload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("role", "user")
+                                put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK.")))
+                            }
+                        )
+                    )
+                    put("generationConfig", JSONObject().put("maxOutputTokens", 16))
+                }
+                val resp = executeGeminiRest(cleanKey, modelName, pingPayload)
+                if (resp.isSuccessful) {
+                    cachedPreferredModel = modelName
+                    return@withContext Result.success(
+                        "Connected! Active free model: $modelName (${models.size} models available)"
+                    )
+                }
+                lastError = resp.errorMessage
+                if (resp.isFatalKeyError) {
+                    return@withContext Result.failure(IllegalStateException(lastError))
+                }
+            }
+            Result.failure(IllegalStateException(lastError))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.localizedMessage ?: "Unable to verify API key."))
+        }
+    }
+
     suspend fun askAssistant(
         userMessage: String,
         userEmail: String,
@@ -249,35 +397,44 @@ class JaniAiRepository {
         recentMessages: List<ChatMessage>,
         installedAppNames: List<String>,
         accessibilityEnabled: Boolean,
+        screenContext: String = "",
         preferredLanguage: String,
+        telemetrySummary: String = "",
+        voicePersona: String = "male",
         customApiKey: String = "",
     ): JaniAssistantResult {
-        val sysInstruction = buildSystemInstruction(
-            userEmail = userEmail,
-            memories = memories,
-            installedAppNames = installedAppNames,
-            accessibilityEnabled = accessibilityEnabled,
-            preferredLanguage = preferredLanguage,
-        )
-
-        if (customApiKey.isNotBlank()) {
+        val cleanKey = sanitizeApiKey(customApiKey)
+        if (cleanKey.isNotBlank()) {
             return askViaCustomApiKey(
-                apiKey = customApiKey,
-                systemPrompt = sysInstruction.parts.joinToString("\n") { it.toString() },
+                apiKey = cleanKey,
                 userMessage = userMessage,
                 memories = memories,
                 recentMessages = recentMessages,
                 userEmail = userEmail,
                 installedAppNames = installedAppNames,
                 accessibilityEnabled = accessibilityEnabled,
+                screenContext = screenContext,
                 preferredLanguage = preferredLanguage,
+                telemetrySummary = telemetrySummary,
+                voicePersona = voicePersona,
             )
         }
+
+        val sysInstruction = buildSystemInstruction(
+            userEmail = userEmail,
+            memories = memories,
+            installedAppNames = installedAppNames,
+            accessibilityEnabled = accessibilityEnabled,
+            screenContext = screenContext,
+            preferredLanguage = preferredLanguage,
+            telemetrySummary = telemetrySummary,
+            voicePersona = voicePersona,
+        )
 
         val primary = createAssistantModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysInstruction)
         val fallback = createAssistantModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysInstruction)
 
-        val history = recentMessages.takeLast(12).map { msg ->
+        val history = recentMessages.takeLast(14).map { msg ->
             content(if (msg.role == "model") "model" else "user") {
                 text(msg.text)
             }
@@ -285,33 +442,252 @@ class JaniAiRepository {
 
         val jsonString = runWithFallback(primary, fallback) { model ->
             val chat = model.startChat(history = history)
-            val buffer = StringBuilder()
-            chat.sendMessageStream(userMessage).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
-            }
-            buffer.toString()
+            chat.sendMessage(userMessage).text.orEmpty()
         }
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("JANI AI returned an empty response.")
         }
-        return parseAssistantJson(jsonString)
+        return parseAssistantJson(jsonString, preferredLanguage)
+    }
+
+    suspend fun askAssistantFromAudio(
+        audioWavBytes: ByteArray,
+        userEmail: String,
+        memories: List<MemoryItem>,
+        recentMessages: List<ChatMessage>,
+        installedAppNames: List<String>,
+        accessibilityEnabled: Boolean,
+        screenContext: String = "",
+        preferredLanguage: String,
+        wakeWordOnly: Boolean,
+        isArmed: Boolean,
+        lastSpokenReply: String = "",
+        telemetrySummary: String = "",
+        voicePersona: String = "male",
+        ownerVoiceWavBytes: ByteArray? = null,
+        strictOwnerVerify: Boolean = false,
+        smartNoiseFilter: Boolean = true,
+        localSpeakerSimilarity: Float? = null,
+        customApiKey: String = "",
+    ): JaniAssistantResult {
+        val cleanKey = sanitizeApiKey(customApiKey)
+        if (cleanKey.isNotBlank()) {
+            return askAudioViaCustomApiKey(
+                apiKey = cleanKey,
+                audioWavBytes = audioWavBytes,
+                userEmail = userEmail,
+                memories = memories,
+                recentMessages = recentMessages,
+                installedAppNames = installedAppNames,
+                accessibilityEnabled = accessibilityEnabled,
+                screenContext = screenContext,
+                preferredLanguage = preferredLanguage,
+                wakeWordOnly = wakeWordOnly,
+                isArmed = isArmed,
+                lastSpokenReply = lastSpokenReply,
+                telemetrySummary = telemetrySummary,
+                voicePersona = voicePersona,
+                ownerVoiceWavBytes = ownerVoiceWavBytes,
+                strictOwnerVerify = strictOwnerVerify,
+                smartNoiseFilter = smartNoiseFilter,
+                localSpeakerSimilarity = localSpeakerSimilarity,
+            )
+        }
+
+        val sysInstruction = buildSystemInstruction(
+            userEmail = userEmail,
+            memories = memories,
+            installedAppNames = installedAppNames,
+            accessibilityEnabled = accessibilityEnabled,
+            screenContext = screenContext,
+            preferredLanguage = preferredLanguage,
+            telemetrySummary = telemetrySummary,
+            voicePersona = voicePersona,
+        )
+        val primary = createAssistantModel("gemini-4-hydrogen", ThinkingLevel.LOW, sysInstruction)
+        val fallback = createAssistantModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL, sysInstruction)
+
+        val history = recentMessages.takeLast(6).map { msg ->
+            content(if (msg.role == "model") "model" else "user") {
+                text(msg.text)
+            }
+        }
+
+        val hasOwnerRef = strictOwnerVerify && ownerVoiceWavBytes != null && ownerVoiceWavBytes.size > 100
+        val audioPrompt = buildAudioInstructionText(
+            wakeWordOnly = wakeWordOnly,
+            isArmed = isArmed,
+            lastSpokenReply = lastSpokenReply,
+            hasOwnerReference = hasOwnerRef,
+            smartNoiseFilter = smartNoiseFilter,
+            localSpeakerSimilarity = localSpeakerSimilarity,
+        )
+
+        val userContent = content("user") {
+            if (hasOwnerRef && ownerVoiceWavBytes != null) {
+                text("AUDIO #1 = VERIFIED OWNER REFERENCE VOICE (learn the owner's vocal timbre & pitch from this clip):")
+                inlineData(ownerVoiceWavBytes, "audio/wav")
+                text("AUDIO #2 = LIVE INCOMING VOICE TO VERIFY AGAINST OWNER AND ANSWER:")
+            }
+            inlineData(audioWavBytes, "audio/wav")
+            text(audioPrompt)
+        }
+
+        val jsonString = runWithFallback(primary, fallback) { model ->
+            val chat = model.startChat(history = history)
+            chat.sendMessage(userContent).text.orEmpty()
+        }
+        if (jsonString.isBlank()) {
+            return JaniAssistantResult(
+                reply = "",
+                speechText = "",
+                detectedLanguage = preferredLanguage,
+                ignoreAudio = true,
+            )
+        }
+        return parseAssistantJson(jsonString, preferredLanguage)
+    }
+
+    suspend fun verifyOwnerVoiceClip(
+        ownerVoiceWavBytes: ByteArray,
+        testWavBytes: ByteArray,
+        localSimilarity: Float,
+        customApiKey: String = "",
+    ): Pair<Boolean, Int> {
+        val cleanKey = sanitizeApiKey(customApiKey)
+        val dspPct = (localSimilarity * 100f).toInt().coerceIn(0, 100)
+        val verifyPrompt = """
+            Compare AUDIO #1 (Enrolled Owner Reference) and AUDIO #2 (Test Voice Sample).
+            Acoustic DSP similarity score: $dspPct%.
+            Determine carefully if the SAME human person is speaking in both clips based on vocal timbre, pitch, and resonance (ignore differences in spoken words or background room tone).
+            Return ONLY JSON: {"isOwnerVoice": true/false, "speakerMatchScore": 0-100, "reply": "short reason", "detectedLanguage": "en"}.
+        """.trimIndent()
+
+        if (cleanKey.isNotBlank()) {
+            val contentsArray = JSONArray().put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put(
+                        "parts",
+                        JSONArray()
+                            .put(JSONObject().put("text", "AUDIO #1 (ENROLLED OWNER):"))
+                            .put(
+                                JSONObject().put(
+                                    "inlineData",
+                                    JSONObject()
+                                        .put("mimeType", "audio/wav")
+                                        .put("data", Base64.encodeToString(ownerVoiceWavBytes, Base64.NO_WRAP))
+                                )
+                            )
+                            .put(JSONObject().put("text", "AUDIO #2 (TEST SAMPLE):"))
+                            .put(
+                                JSONObject().put(
+                                    "inlineData",
+                                    JSONObject()
+                                        .put("mimeType", "audio/wav")
+                                        .put("data", Base64.encodeToString(testWavBytes, Base64.NO_WRAP))
+                                )
+                            )
+                            .put(JSONObject().put("text", verifyPrompt))
+                    )
+                }
+            )
+            val discovered = runCatching { fetchAvailableTextModels(cleanKey, forceRefresh = false) }.getOrDefault(emptyList())
+            val candidates = buildRestCandidateOrder(cleanKey, discovered)
+            for (modelName in candidates) {
+                val payload = JSONObject().apply {
+                    put("contents", contentsArray)
+                    put("generationConfig", JSONObject().put("responseMimeType", "application/json").put("maxOutputTokens", 256))
+                }
+                val resp = withContext(Dispatchers.IO) { executeGeminiRest(cleanKey, modelName, payload) }
+                if (resp.isSuccessful && resp.text.isNotBlank()) {
+                    val parsed = parseAssistantJson(resp.text, "en")
+                    val blended = ((parsed.speakerMatchScore * 0.7f) + (dspPct * 0.3f)).toInt().coerceIn(0, 100)
+                    return parsed.isOwnerVoice to blended
+                }
+            }
+            return (localSimilarity >= 0.62f) to dspPct
+        }
+
+        val model = createAssistantModel(
+            modelName = "gemini-3.5-flash-lite",
+            level = ThinkingLevel.MINIMAL,
+            systemInstruction = content { text("You are a strict speaker identity verification analyzer.") }
+        )
+        val res = withTimeout(PRIMARY_TIMEOUT_MS) {
+            model.generateContent(
+                content("user") {
+                    text("AUDIO #1 (ENROLLED OWNER):")
+                    inlineData(ownerVoiceWavBytes, "audio/wav")
+                    text("AUDIO #2 (TEST SAMPLE):")
+                    inlineData(testWavBytes, "audio/wav")
+                    text(verifyPrompt)
+                }
+            ).text.orEmpty()
+        }
+        if (res.isBlank()) return (localSimilarity >= 0.62f) to dspPct
+        val parsed = parseAssistantJson(res, "en")
+        val blended = ((parsed.speakerMatchScore * 0.7f) + (dspPct * 0.3f)).toInt().coerceIn(0, 100)
+        return parsed.isOwnerVoice to blended
+    }
+
+    private fun buildAudioInstructionText(
+        wakeWordOnly: Boolean,
+        isArmed: Boolean,
+        lastSpokenReply: String,
+        hasOwnerReference: Boolean = false,
+        smartNoiseFilter: Boolean = true,
+        localSpeakerSimilarity: Float? = null,
+    ): String = buildString {
+        appendLine("Listen carefully to the live user voice audio clip (Urdu, Roman Urdu, Hindi, or English) and respond in JSON.")
+        appendLine("CRITICAL RULES:")
+        if (hasOwnerReference) {
+            val simPct = ((localSpeakerSimilarity ?: 0.75f) * 100f).toInt()
+            appendLine("0. OWNER VOICE LOCK IS ACTIVE (Acoustic DSP score: $simPct%). Compare AUDIO #2's speaker timbre/pitch against AUDIO #1 (Verified Owner Reference). If AUDIO #2 is spoken by a DIFFERENT human (friend, stranger, child, TV actor) set isOwnerVoice=false, speakerMatchScore=<0..100>, ignoreAudio=true, reply='', speechText=''. Only answer when AUDIO #2 matches the enrolled owner!")
+        } else {
+            appendLine("0. Set isOwnerVoice=true, speakerMatchScore=100.")
+        }
+        if (smartNoiseFilter) {
+            appendLine("1. CLEAN BRAIN FILTER: Focus ONLY on clear foreground speech directed AT JANI. If the clip is background noise, crowd/family side-conversation not speaking to JANI, TV/YouTube audio, coughing, or mumbled off-mic noise, set ignoreAudio=true, reply='', speechText=''.")
+        }
+        appendLine("2. ONLY ignore echo if it strictly repeats JANI's last spoken line ('$lastSpokenReply'). Clear direct questions, tasks, 'Suno', 'Jani', 'Jarvis', or 'Stop' from the main speaker MUST NEVER be ignored (set ignoreAudio=false and transcribe accurately into `transcript`).")
+        appendLine("3. If user ONLY says a speech-stop word ('Stop', 'Ruko', 'Ruk jao', 'Bas', 'Bas karo', 'Chup', 'Khamosh', 'Bolna band karo'), set isStopSpeech=true, ignoreAudio=false, transcript=<words>, reply='', speechText=''.")
+        appendLine("4. If user ONLY calls JANI without giving a task yet (e.g. 'Suno', 'Suno bhai', 'Jani', 'Jani suno', 'Jaane suno', 'Johny suno', 'Hey Jani', 'Jarvis'), set isWakeOnly=true, ignoreAudio=false, detectedLanguage='ur', transcript=<words>, reply='Ji sir, kya kaam hai?', speechText='جی سر، کیا کام ہے؟'.")
+        if (wakeWordOnly && !isArmed) {
+            appendLine("5. Wake-word mode is ON and not armed yet: if user's words do NOT mention 'Suno'/'Jani'/'Johny'/'Jaane'/'Jarvis' and are NOT a stop command, set ignoreAudio=true while keeping transcript filled.")
+        } else {
+            appendLine("5. Hands-free mode is ON: answer the verified speaker's request or question directly in `reply` + pure Urdu/Hindi/English `speechText`, and set `actionType`/`actionTarget`/`memoryToSave` if requested.")
+        }
     }
 
     private suspend fun askViaCustomApiKey(
         apiKey: String,
-        systemPrompt: String,
         userMessage: String,
         memories: List<MemoryItem>,
         recentMessages: List<ChatMessage>,
         userEmail: String,
         installedAppNames: List<String>,
         accessibilityEnabled: Boolean,
+        screenContext: String,
         preferredLanguage: String,
+        telemetrySummary: String,
+        voicePersona: String,
     ): JaniAssistantResult = withContext(Dispatchers.IO) {
-        val memoryText = memories.take(25).joinToString("\n") { "- [${it.category}] ${it.content}" }
+        val memoryText = if (memories.isEmpty()) {
+            "None yet."
+        } else {
+            memories.take(40).joinToString("\n") { "- [${it.category}] ${it.content}" }
+        }
+        val langHint = when (preferredLanguage) {
+            "ur" -> "Prefer Urdu / Roman Urdu unless user writes another language."
+            "hi" -> "Prefer Hindi unless user writes another language."
+            "en" -> "Prefer English unless user writes another language."
+            else -> "Match the user's language (Urdu, Roman Urdu, Hindi, or English)."
+        }
+
         val contentsArray = JSONArray().apply {
-            recentMessages.takeLast(8).forEach { msg ->
+            recentMessages.takeLast(14).forEach { msg ->
                 put(
                     JSONObject().apply {
                         put("role", if (msg.role == "model") "model" else "user")
@@ -328,66 +704,315 @@ class JaniAiRepository {
         }
 
         val sysText = buildString {
-            appendLine("You are JANI AI v1.0 for Gmail $userEmail. Language pref: $preferredLanguage.")
-            appendLine("Be 100% honest about device capabilities. Installed apps: ${installedAppNames.take(30).joinToString(", ")}.")
-            appendLine("Accessibility enabled: $accessibilityEnabled.")
-            appendLine("Memories:\n$memoryText")
-            appendLine("Return ONLY valid JSON with keys: reply (string), detectedLanguage ('en'|'ur'|'hi'), memoryToSave (string or null), memoryCategory ('preference'|'fact'|'task'|'contact'|'general'), actionType ('NONE'|'OPEN_APP'|'SET_ALARM'|'SEND_SMS'|'DIAL_NUMBER'|'SEARCH_WEB'|'OPEN_SETTINGS'|'GLOBAL_ACTION'|'GENERATE_IMAGE'), actionTarget (string or null).")
+            appendLine("You are JANI AI v2.0, an advanced, fast, Tony Stark JARVIS-level personal assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
+            appendLine("Speak like a warm, sharp, polite Pakistani human—zero fluff, zero robotic phrasing. Never claim an app is missing if it appears in Installed apps.")
+            appendLine("LIVE DEVICE TELEMETRY:\n${telemetrySummary.ifBlank { "Active" }}")
+            appendLine("Installed apps (${installedAppNames.size}): ${installedAppNames.take(150).joinToString(", ")}.")
+            appendLine("Accessibility screen control enabled: $accessibilityEnabled.")
+            appendLine("LIVE SCREEN CONTEXT:\n${screenContext.ifBlank { "No screen snapshot available." }}")
+            appendLine("HUMAN SPEECH RULE: Always return `speechText` in PURE natural Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown/emojis/Roman Urdu letters inside `ur` speechText.")
+            appendLine("MEMORY RULE: Always remember past conversation and Saved Gmail memories below. Whenever the user says 'yaad rakhna', 'remember', or shares personal facts/preferences/names/tasks/contacts, populate memoryToSave concisely.")
+            appendLine("Actions supported: OPEN_APP (app name), SET_ALARM ('HH:mm|Label'), SEND_SMS ('phone|message'), DIAL_NUMBER (phone), SEARCH_WEB (query), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT (exact button/item text visible on screen), TYPE_TEXT ('text' or 'fieldHint|text'), SCROLL_SCREEN ('DOWN'|'UP'|'LEFT'|'RIGHT'), TAP_POINT ('xPct,yPct'), PRESS_SEND, READ_SCREEN, GENERATE_IMAGE (English prompt), SET_VOICE_GENDER ('male'|'female'), NONE.")
+            appendLine("Saved Gmail memories:\n$memoryText")
+            appendLine("Return ONLY valid JSON (no markdown) with keys: reply, speechText, detectedLanguage ('en'|'ur'|'hi'), transcript (string or null), isWakeOnly (boolean), ignoreAudio (boolean), isStopSpeech (boolean), memoryToSave (string or null), memoryCategory ('preference'|'fact'|'task'|'contact'|'general'), actionType, actionTarget (string or null).")
         }
 
-        val payload = JSONObject().apply {
-            put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
-            put("contents", contentsArray)
-            put("generationConfig", JSONObject().apply {
-                put("responseMimeType", "application/json")
-                put("maxOutputTokens", 2048)
-            })
+        // Fast-path: jump straight into candidate models without blocking on a pre-flight GET /models call
+        val cachedDisc = if (cachedKeyForModels == apiKey) cachedDiscoveredModels else emptyList()
+        val initialCandidates = buildRestCandidateOrder(apiKey, cachedDisc)
+
+        var lastError = "Failed to connect with free Gemini API key."
+        val tried = HashSet<String>()
+
+        suspend fun tryModelList(modelsToTry: List<String>): JaniAssistantResult? {
+            for (modelName in modelsToTry) {
+                if (!tried.add(modelName)) continue
+                currentCoroutineContext().ensureActive()
+
+                val genConfig = JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("maxOutputTokens", 1536)
+                    if ("2.5" in modelName || "3-" in modelName) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
+                }
+                val strictPayload = JSONObject().apply {
+                    put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                    put("contents", contentsArray)
+                    put("generationConfig", genConfig)
+                }
+
+                var resp = executeGeminiRest(apiKey, modelName, strictPayload)
+                if (!resp.isSuccessful && resp.httpCode == 400 && !resp.isFatalKeyError) {
+                    val relaxedPayload = JSONObject().apply {
+                        put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                        put("contents", contentsArray)
+                        put("generationConfig", JSONObject().put("maxOutputTokens", 1536))
+                    }
+                    resp = executeGeminiRest(apiKey, modelName, relaxedPayload)
+                }
+
+                if (resp.isSuccessful) {
+                    val rawText = resp.text
+                    if (rawText.isNotBlank()) {
+                        cachedPreferredModel = modelName
+                        return parseAssistantJson(rawText, preferredLanguage)
+                    }
+                    lastError = "Model $modelName returned an empty response."
+                    continue
+                }
+
+                lastError = resp.errorMessage
+                Log.w(TAG, "REST model $modelName failed (${resp.httpCode}): $lastError")
+                if (resp.isFatalKeyError) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+            return null
         }
 
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
-        val request = Request.Builder()
-            .url(url)
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+        tryModelList(initialCandidates)?.let { return@withContext it }
 
-        val response = httpClient.newCall(request).execute()
-        val bodyStr = response.body?.string().orEmpty()
-        if (!response.isSuccessful) {
-            throw IllegalStateException("Custom API Key error (${response.code}): ${bodyStr.take(240)}")
+        // Only query /models if all default fast candidates failed
+        val discovered = runCatching { fetchAvailableTextModels(apiKey, forceRefresh = true) }.getOrDefault(emptyList())
+        if (discovered.isNotEmpty()) {
+            tryModelList(buildRestCandidateOrder(apiKey, discovered))?.let { return@withContext it }
         }
-        val root = JSONObject(bodyStr)
-        val rawText = root.optJSONArray("candidates")
-            ?.optJSONObject(0)
-            ?.optJSONObject("content")
-            ?.optJSONArray("parts")
-            ?.optJSONObject(0)
-            ?.optString("text")
-            .orEmpty()
-        if (rawText.isBlank()) {
-            throw IllegalStateException("Custom API key returned empty text.")
-        }
-        parseAssistantJson(rawText)
+        throw IllegalStateException(lastError)
     }
 
-    private fun parseAssistantJson(jsonString: String): JaniAssistantResult {
-        val json = JSONObject(jsonString)
-        val reply = json.optString("reply").ifBlank { "Command processed." }
-        val lang = json.optString("detectedLanguage", "en").ifBlank { "en" }
-        val memory = if (json.isNull("memoryToSave")) null else json.optString("memoryToSave").takeIf { it.isNotBlank() }
-        val memCat = MemoryCategory.fromRaw(json.optString("memoryCategory", "general"))
-        val actionType = DeviceActionType.fromRaw(json.optString("actionType", "NONE"))
-        val actionTarget = if (json.isNull("actionTarget")) null else json.optString("actionTarget").takeIf { it.isNotBlank() }
-        return JaniAssistantResult(
-            reply = reply,
-            detectedLanguage = lang,
-            memoryToSave = memory,
-            memoryCategory = memCat,
-            actionType = actionType,
-            actionTarget = actionTarget,
+    private suspend fun askAudioViaCustomApiKey(
+        apiKey: String,
+        audioWavBytes: ByteArray,
+        userEmail: String,
+        memories: List<MemoryItem>,
+        recentMessages: List<ChatMessage>,
+        installedAppNames: List<String>,
+        accessibilityEnabled: Boolean,
+        screenContext: String,
+        preferredLanguage: String,
+        wakeWordOnly: Boolean,
+        isArmed: Boolean,
+        lastSpokenReply: String,
+        telemetrySummary: String,
+        voicePersona: String,
+        ownerVoiceWavBytes: ByteArray?,
+        strictOwnerVerify: Boolean,
+        smartNoiseFilter: Boolean,
+        localSpeakerSimilarity: Float?,
+    ): JaniAssistantResult = withContext(Dispatchers.IO) {
+        val memoryText = if (memories.isEmpty()) {
+            "None yet."
+        } else {
+            memories.take(40).joinToString("\n") { "- [${it.category}] ${it.content}" }
+        }
+        val langHint = when (preferredLanguage) {
+            "ur" -> "Prefer Urdu / Roman Urdu unless user speaks another language."
+            "hi" -> "Prefer Hindi unless user speaks another language."
+            "en" -> "Prefer English unless user speaks another language."
+            else -> "Match the speaker's language (Urdu, Roman Urdu, Hindi, or English)."
+        }
+
+        val hasOwnerRef = strictOwnerVerify && ownerVoiceWavBytes != null && ownerVoiceWavBytes.size > 100
+        val audioBase64 = Base64.encodeToString(audioWavBytes, Base64.NO_WRAP)
+        val audioPrompt = buildAudioInstructionText(
+            wakeWordOnly = wakeWordOnly,
+            isArmed = isArmed,
+            lastSpokenReply = lastSpokenReply,
+            hasOwnerReference = hasOwnerRef,
+            smartNoiseFilter = smartNoiseFilter,
+            localSpeakerSimilarity = localSpeakerSimilarity,
         )
+
+        val userParts = JSONArray().apply {
+            if (hasOwnerRef && ownerVoiceWavBytes != null) {
+                put(JSONObject().put("text", "AUDIO #1 = VERIFIED OWNER REFERENCE VOICE:"))
+                put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "audio/wav")
+                            .put("data", Base64.encodeToString(ownerVoiceWavBytes, Base64.NO_WRAP))
+                    )
+                )
+                put(JSONObject().put("text", "AUDIO #2 = LIVE INCOMING VOICE TO VERIFY & ANSWER:"))
+            }
+            put(
+                JSONObject().put(
+                    "inlineData",
+                    JSONObject()
+                        .put("mimeType", "audio/wav")
+                        .put("data", audioBase64)
+                )
+            )
+            put(JSONObject().put("text", audioPrompt))
+        }
+
+        val contentsArray = JSONArray().apply {
+            recentMessages.takeLast(6).forEach { msg ->
+                put(
+                    JSONObject().apply {
+                        put("role", if (msg.role == "model") "model" else "user")
+                        put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                    }
+                )
+            }
+            put(
+                JSONObject().apply {
+                    put("role", "user")
+                    put("parts", userParts)
+                }
+            )
+        }
+
+        val sysText = buildString {
+            appendLine("You are JANI AI v2.0, a Tony Stark JARVIS-style human-sounding personal assistant for Gmail $userEmail. $langHint Voice persona: $voicePersona.")
+            appendLine("LIVE DEVICE TELEMETRY:\n${telemetrySummary.ifBlank { "Active" }}")
+            appendLine("Installed apps (${installedAppNames.size}): ${installedAppNames.take(150).joinToString(", ")}.")
+            appendLine("Accessibility screen control enabled: $accessibilityEnabled.")
+            appendLine("LIVE SCREEN CONTEXT:\n${screenContext.ifBlank { "No screen snapshot available." }}")
+            appendLine("HUMAN SPEECH RULE: Always return `speechText` in PURE natural Pakistani Urdu Arabic script (اردو) when detectedLanguage='ur' (e.g. 'جی سر، کیا کام ہے؟'), Devanagari when 'hi', plain English when 'en'. Zero markdown, zero emojis, no Roman Urdu inside `ur` speechText.")
+            appendLine("MEMORY RULE: Whenever the user says 'yaad rakhna', 'remember', or shares personal facts/preferences/names/tasks/contacts, populate memoryToSave concisely.")
+            appendLine("Actions supported: OPEN_APP (app name), SET_ALARM ('HH:mm|Label'), SEND_SMS ('phone|message'), DIAL_NUMBER (phone), SEARCH_WEB (query), OPEN_SETTINGS ('internet'|'wifi'|'bluetooth'|'accessibility'), GLOBAL_ACTION ('HOME'|'BACK'|'RECENTS'|'NOTIFICATIONS'|'QUICK_SETTINGS'|'LOCK_SCREEN'), CLICK_TEXT (exact button/item text on screen), TYPE_TEXT ('text' or 'fieldHint|text'), SCROLL_SCREEN ('DOWN'|'UP'|'LEFT'|'RIGHT'), TAP_POINT ('xPct,yPct'), PRESS_SEND, READ_SCREEN, GENERATE_IMAGE (English prompt), SET_VOICE_GENDER ('male'|'female'), NONE.")
+            appendLine("Saved Gmail memories:\n$memoryText")
+            appendLine("Return ONLY valid JSON with keys: reply, speechText, detectedLanguage ('en'|'ur'|'hi'), transcript, isWakeOnly (bool), ignoreAudio (bool), isStopSpeech (bool), isOwnerVoice (bool), speakerMatchScore (0-100 int), memoryToSave (string or null), memoryCategory ('preference'|'fact'|'task'|'contact'|'general'), actionType, actionTarget (string or null).")
+        }
+
+        val cachedDisc = if (cachedKeyForModels == apiKey) cachedDiscoveredModels else emptyList()
+        val initialCandidates = buildRestCandidateOrder(apiKey, cachedDisc)
+
+        var lastError = "Failed to process voice with Gemini API key."
+        val tried = HashSet<String>()
+
+        suspend fun tryAudioModels(modelsToTry: List<String>): JaniAssistantResult? {
+            for (modelName in modelsToTry) {
+                if (!tried.add(modelName)) continue
+                currentCoroutineContext().ensureActive()
+
+                val genConfig = JSONObject().apply {
+                    put("responseMimeType", "application/json")
+                    put("maxOutputTokens", 1200)
+                    if ("2.5" in modelName || "3-" in modelName) {
+                        put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+                    }
+                }
+                val strictPayload = JSONObject().apply {
+                    put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                    put("contents", contentsArray)
+                    put("generationConfig", genConfig)
+                }
+
+                var resp = executeGeminiRest(apiKey, modelName, strictPayload)
+                if (!resp.isSuccessful && resp.httpCode == 400 && !resp.isFatalKeyError) {
+                    val relaxedPayload = JSONObject().apply {
+                        put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysText))))
+                        put("contents", contentsArray)
+                        put("generationConfig", JSONObject().put("maxOutputTokens", 1200))
+                    }
+                    resp = executeGeminiRest(apiKey, modelName, relaxedPayload)
+                }
+
+                if (resp.isSuccessful && resp.text.isNotBlank()) {
+                    cachedPreferredModel = modelName
+                    return parseAssistantJson(resp.text, preferredLanguage)
+                }
+                lastError = resp.errorMessage
+                if (resp.isFatalKeyError) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+            return null
+        }
+
+        tryAudioModels(initialCandidates)?.let { return@withContext it }
+
+        val discovered = runCatching { fetchAvailableTextModels(apiKey, forceRefresh = true) }.getOrDefault(emptyList())
+        if (discovered.isNotEmpty()) {
+            tryAudioModels(buildRestCandidateOrder(apiKey, discovered))?.let { return@withContext it }
+        }
+        throw IllegalStateException(lastError)
     }
 
-    suspend fun generateImage(prompt: String): Bitmap {
+    private fun parseAssistantJson(rawInput: String, fallbackLang: String = "en"): JaniAssistantResult {
+        val cleaned = rawInput
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        val jsonCandidate = run {
+            val start = cleaned.indexOf('{')
+            val end = cleaned.lastIndexOf('}')
+            if (start >= 0 && end > start) cleaned.substring(start, end + 1) else cleaned
+        }
+
+        return try {
+            val json = JSONObject(jsonCandidate)
+            val rawIgnore = json.optBoolean("ignoreAudio", false)
+            val isStopSpeech = json.optBoolean("isStopSpeech", false)
+            val isWakeOnly = json.optBoolean("isWakeOnly", false)
+            val isOwnerVoice = json.optBoolean("isOwnerVoice", true)
+            val speakerMatchScore = json.optInt("speakerMatchScore", if (isOwnerVoice) 100 else 20).coerceIn(0, 100)
+            val transcript = if (json.isNull("transcript")) "" else json.optString("transcript").takeIf { it != "null" }.orEmpty()
+            val rawReply = json.optString("reply").takeIf { it != "null" }.orEmpty()
+            val ignoreAudio = !isOwnerVoice || (rawIgnore && rawReply.isBlank() && !isWakeOnly && !isStopSpeech)
+            val reply = when {
+                ignoreAudio || isStopSpeech -> ""
+                isWakeOnly && rawReply.isBlank() -> "Ji sir, kya kaam hai?"
+                rawReply.isNotBlank() -> rawReply
+                else -> cleaned.ifBlank { "Command processed." }
+            }
+            val lang = json.optString("detectedLanguage", inferLanguageCode(reply, fallbackLang))
+                .ifBlank { inferLanguageCode(reply, fallbackLang) }
+            val rawSpeech = if (json.isNull("speechText")) "" else json.optString("speechText").takeIf { it != "null" }.orEmpty()
+            val speechText = when {
+                ignoreAudio || isStopSpeech -> ""
+                isWakeOnly && rawSpeech.isBlank() -> "جی سر، کیا کام ہے؟"
+                rawSpeech.isNotBlank() -> rawSpeech
+                else -> reply
+            }
+            val memory = if (json.isNull("memoryToSave")) null else json.optString("memoryToSave").takeIf { it.isNotBlank() && it != "null" }
+            val memCat = MemoryCategory.fromRaw(json.optString("memoryCategory", "general"))
+            val actionType = DeviceActionType.fromRaw(json.optString("actionType", "NONE"))
+            val actionTarget = if (json.isNull("actionTarget")) null else json.optString("actionTarget").takeIf { it.isNotBlank() && it != "null" }
+            JaniAssistantResult(
+                reply = reply,
+                speechText = speechText,
+                detectedLanguage = lang,
+                transcript = transcript,
+                isWakeOnly = isWakeOnly,
+                ignoreAudio = ignoreAudio,
+                isStopSpeech = isStopSpeech,
+                isOwnerVoice = isOwnerVoice,
+                speakerMatchScore = speakerMatchScore,
+                memoryToSave = memory,
+                memoryCategory = memCat,
+                actionType = actionType,
+                actionTarget = actionTarget,
+            )
+        } catch (_: Exception) {
+            val plainReply = cleaned.ifBlank { "Command processed." }
+            JaniAssistantResult(
+                reply = plainReply,
+                speechText = plainReply,
+                detectedLanguage = inferLanguageCode(plainReply, fallbackLang),
+            )
+        }
+    }
+
+    private fun inferLanguageCode(text: String, preferred: String): String {
+        if (preferred in listOf("ur", "hi", "en")) return preferred
+        if (text.any { it in '\u0600'..'\u06FF' }) return "ur"
+        if (text.any { it in '\u0900'..'\u097F' }) return "hi"
+        return "en"
+    }
+
+    suspend fun generateImage(prompt: String, customApiKey: String = ""): Bitmap {
+        val cleanKey = sanitizeApiKey(customApiKey)
+        if (cleanKey.isNotBlank()) {
+            return generateImageViaCustomApiKey(cleanKey, prompt)
+        }
         val bitmap = withTimeout(IMAGE_TIMEOUT_MS) {
             val response = imageModel.generateContent(prompt)
             response.candidates.firstOrNull()
@@ -397,10 +1022,83 @@ class JaniAiRepository {
         return bitmap ?: throw IllegalStateException("No image was returned by Gemini image generation.")
     }
 
+    private suspend fun generateImageViaCustomApiKey(apiKey: String, prompt: String): Bitmap =
+        withContext(Dispatchers.IO) {
+            var lastError = "Image generation is not available on this free API key tier."
+            for (modelName in FREE_IMAGE_MODEL_CANDIDATES) {
+                val payload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("role", "user")
+                                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                            }
+                        )
+                    )
+                    put(
+                        "generationConfig",
+                        JSONObject().apply {
+                            put("responseModalities", JSONArray().put("TEXT").put("IMAGE"))
+                        }
+                    )
+                }
+
+                val url = "$GEMINI_REST_BASE/models/$modelName:generateContent?key=$apiKey"
+                val req = Request.Builder()
+                    .url(url)
+                    .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                val response = httpClient.newCall(req).execute()
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    val parsedMsg = extractRestErrorMessage(response.code, bodyStr)
+                    if (response.code == 429 && ("limit: 0" in parsedMsg.lowercase() || "quota" in parsedMsg.lowercase())) {
+                        lastError = "Free Gemini API keys have 0 quota for Gemini image generation models. Chat, Voice & AI Tools work free; enable AI Studio billing or use built-in mode for image synthesis."
+                        continue
+                    }
+                    lastError = parsedMsg
+                    if (isFatalKeyHttpError(response.code, parsedMsg)) {
+                        throw IllegalStateException(lastError)
+                    }
+                    continue
+                }
+
+                val root = JSONObject(bodyStr)
+                val parts = root.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        val inline = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                        val b64 = inline?.optString("data").orEmpty()
+                        if (b64.isNotBlank()) {
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (bmp != null) return@withContext bmp
+                        }
+                    }
+                }
+            }
+            throw IllegalStateException(lastError)
+        }
+
     suspend fun runToolStream(
         toolPrompt: String,
+        customApiKey: String = "",
         onChunk: (String) -> Unit,
     ): String {
+        val cleanKey = sanitizeApiKey(customApiKey)
+        if (cleanKey.isNotBlank()) {
+            val output = runToolViaCustomApiKey(cleanKey, toolPrompt)
+            onChunk(output)
+            return output
+        }
+
         val primary = createTextModel("gemini-4-hydrogen", ThinkingLevel.LOW)
         val fallback = createTextModel("gemini-3.5-flash-lite", ThinkingLevel.MINIMAL)
         return runWithFallback(primary, fallback) { model ->
@@ -414,5 +1112,172 @@ class JaniAiRepository {
             }
             buffer.toString()
         }
+    }
+
+    private suspend fun runToolViaCustomApiKey(apiKey: String, prompt: String): String =
+        withContext(Dispatchers.IO) {
+            val discovered = runCatching { fetchAvailableTextModels(apiKey, forceRefresh = false) }.getOrDefault(emptyList())
+            val candidates = buildRestCandidateOrder(apiKey, discovered)
+            var lastError = "AI tool request failed."
+            for (modelName in candidates) {
+                currentCoroutineContext().ensureActive()
+                val payload = JSONObject().apply {
+                    put(
+                        "contents",
+                        JSONArray().put(
+                            JSONObject().apply {
+                                put("role", "user")
+                                put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                            }
+                        )
+                    )
+                    put("generationConfig", JSONObject().put("maxOutputTokens", 3072))
+                }
+                val resp = executeGeminiRest(apiKey, modelName, payload)
+                if (resp.isSuccessful && resp.text.isNotBlank()) {
+                    cachedPreferredModel = modelName
+                    return@withContext resp.text
+                }
+                lastError = resp.errorMessage
+                if (resp.isFatalKeyError) {
+                    throw IllegalStateException(lastError)
+                }
+            }
+            throw IllegalStateException(lastError)
+        }
+
+    private data class RestCallOutcome(
+        val isSuccessful: Boolean,
+        val httpCode: Int,
+        val text: String,
+        val errorMessage: String,
+        val isFatalKeyError: Boolean,
+    )
+
+    private fun executeGeminiRest(apiKey: String, modelName: String, payload: JSONObject): RestCallOutcome {
+        val url = "$GEMINI_REST_BASE/models/$modelName:generateContent?key=$apiKey"
+        val request = Request.Builder()
+            .url(url)
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val response = httpClient.newCall(request).execute()
+        val bodyStr = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+            val msg = extractRestErrorMessage(response.code, bodyStr)
+            return RestCallOutcome(
+                isSuccessful = false,
+                httpCode = response.code,
+                text = "",
+                errorMessage = msg,
+                isFatalKeyError = isFatalKeyHttpError(response.code, msg),
+            )
+        }
+
+        val root = JSONObject(bodyStr)
+        val parts = root.optJSONArray("candidates")
+            ?.optJSONObject(0)
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+        val combined = buildString {
+            if (parts != null) {
+                for (i in 0 until parts.length()) {
+                    val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+                    if (t.isNotBlank()) append(t)
+                }
+            }
+        }
+        return RestCallOutcome(
+            isSuccessful = true,
+            httpCode = response.code,
+            text = combined,
+            errorMessage = "",
+            isFatalKeyError = false,
+        )
+    }
+
+    private fun fetchAvailableTextModels(apiKey: String, forceRefresh: Boolean): List<String> {
+        if (!forceRefresh && cachedKeyForModels == apiKey && cachedDiscoveredModels.isNotEmpty()) {
+            return cachedDiscoveredModels
+        }
+        val request = Request.Builder()
+            .url("$GEMINI_REST_BASE/models?key=$apiKey&pageSize=100")
+            .get()
+            .build()
+        val response = httpClient.newCall(request).execute()
+        val bodyStr = response.body?.string().orEmpty()
+        if (!response.isSuccessful) {
+            val msg = extractRestErrorMessage(response.code, bodyStr)
+            throw IllegalStateException(msg)
+        }
+        val modelsArr = JSONObject(bodyStr).optJSONArray("models") ?: JSONArray()
+        val discovered = mutableListOf<String>()
+        for (i in 0 until modelsArr.length()) {
+            val obj = modelsArr.optJSONObject(i) ?: continue
+            val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+            var supportsGenerate = false
+            for (j in 0 until methods.length()) {
+                if (methods.optString(j) == "generateContent") {
+                    supportsGenerate = true
+                    break
+                }
+            }
+            if (!supportsGenerate) continue
+            val name = obj.optString("name").removePrefix("models/")
+            if (name.startsWith("gemini") &&
+                "embedding" !in name &&
+                "image" !in name &&
+                "tts" !in name &&
+                "robotics" !in name
+            ) {
+                discovered.add(name)
+            }
+        }
+        cachedKeyForModels = apiKey
+        cachedDiscoveredModels = discovered
+        return discovered
+    }
+
+    private fun buildRestCandidateOrder(apiKey: String, discovered: List<String>): List<String> {
+        val ordered = LinkedHashSet<String>()
+        val cached = cachedPreferredModel
+        if (cached != null && cachedKeyForModels == apiKey && (discovered.isEmpty() || cached in discovered)) {
+            ordered.add(cached)
+        }
+        if (discovered.isNotEmpty()) {
+            for (preferred in FREE_TEXT_MODEL_PRIORITY) {
+                if (preferred in discovered) ordered.add(preferred)
+            }
+            discovered.filter { "flash" in it }.forEach { ordered.add(it) }
+            discovered.forEach { ordered.add(it) }
+        } else {
+            ordered.addAll(FREE_TEXT_MODEL_PRIORITY)
+        }
+        return ordered.take(6)
+    }
+
+    private fun extractRestErrorMessage(code: Int, bodyStr: String): String {
+        val parsed = runCatching {
+            JSONObject(bodyStr).optJSONObject("error")?.optString("message").orEmpty()
+        }.getOrDefault("")
+        val detail = parsed.ifBlank { bodyStr.take(200) }
+        return when {
+            "api key not valid" in detail.lowercase() || "api_key_invalid" in bodyStr.lowercase() ->
+                "Invalid Gemini API key. Copy a valid free key from aistudio.google.com/apikey."
+            code == 403 && "leaked" in detail.lowercase() ->
+                "This API key was disabled/leaked by Google. Generate a fresh free key in Google AI Studio."
+            code == 429 ->
+                "Free-tier rate limit reached ($detail). Wait a few seconds and try again."
+            else -> "Gemini API ($code): $detail"
+        }
+    }
+
+    private fun isFatalKeyHttpError(code: Int, message: String): Boolean {
+        val lower = message.lowercase()
+        return code == 401 ||
+            "api key not valid" in lower ||
+            "api_key_invalid" in lower ||
+            "leaked" in lower ||
+            (code == 403 && "quota" !in lower && "rate" !in lower)
     }
 }

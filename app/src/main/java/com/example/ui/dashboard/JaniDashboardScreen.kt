@@ -87,6 +87,8 @@ import com.example.ui.components.HolographicWaveformBar
 import com.example.ui.components.QuickActionsCard
 import com.example.ui.components.RecentActivityCard
 import com.example.ui.components.SystemStatusCard
+import com.example.ui.components.VoiceGenderTogglePill
+import com.example.ui.components.VoiceVerifyBadgeChip
 import com.example.ui.theme.DangerRed
 import com.example.ui.theme.DeepPanel
 import com.example.ui.theme.GlassPanelLight
@@ -119,6 +121,7 @@ fun JaniDashboardScreen(
     val aiError by viewModel.aiError.collectAsStateWithLifecycle()
     val imageGenState by viewModel.imageGenState.collectAsStateWithLifecycle()
     val toolUiState by viewModel.toolUiState.collectAsStateWithLifecycle()
+    val apiKeyTestState by viewModel.apiKeyTestState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val accessibilityConnected by viewModel.accessibilityConnected.collectAsStateWithLifecycle()
     val serviceRunning by viewModel.serviceRunning.collectAsStateWithLifecycle()
@@ -128,16 +131,28 @@ fun JaniDashboardScreen(
     val activitiesState by viewModel.activitiesState.collectAsStateWithLifecycle()
 
     val isListening by viewModel.voiceEngine.isListening.collectAsStateWithLifecycle()
+    val continuousMode by viewModel.voiceEngine.continuousMode.collectAsStateWithLifecycle()
+    val isArmed by viewModel.isArmed.collectAsStateWithLifecycle()
     val isSpeaking by viewModel.voiceEngine.isSpeaking.collectAsStateWithLifecycle()
     val rmsLevel by viewModel.voiceEngine.rmsLevel.collectAsStateWithLifecycle()
     val partialTranscript by viewModel.voiceEngine.partialTranscript.collectAsStateWithLifecycle()
     val voiceError by viewModel.voiceEngine.voiceError.collectAsStateWithLifecycle()
+    val voiceVerifyState by viewModel.voiceVerifyState.collectAsStateWithLifecycle()
 
     var commandDraft by remember { mutableStateOf("") }
     var permissionTick by remember { mutableIntStateOf(0) }
+    var pendingMicAction by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(settings.lockScreenMode) {
         onLockScreenPreferenceChanged(settings.lockScreenMode)
+    }
+
+    LaunchedEffect(settings.persistentServiceEnabled) {
+        if (settings.persistentServiceEnabled &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            viewModel.updatePersistentService(context, true)
+        }
     }
 
     val micGranted = remember(permissionTick) {
@@ -156,8 +171,14 @@ fun JaniDashboardScreen(
 
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         permissionTick++
+        val pending = pendingMicAction
+        pendingMicAction = null
         if (granted) {
-            viewModel.toggleVoiceListening()
+            when (pending) {
+                "enroll" -> viewModel.startOwnerVoiceEnrollment()
+                "test" -> viewModel.testOwnerVoiceMatch()
+                else -> viewModel.toggleVoiceListening()
+            }
         }
     }
     val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -177,6 +198,25 @@ fun JaniDashboardScreen(
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             viewModel.toggleVoiceListening()
         } else {
+            pendingMicAction = "listen"
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun triggerEnrollmentWithPermission() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            viewModel.startOwnerVoiceEnrollment()
+        } else {
+            pendingMicAction = "enroll"
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    fun triggerVoiceTestWithPermission() {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            viewModel.testOwnerVoiceMatch()
+        } else {
+            pendingMicAction = "test"
             micLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
@@ -237,7 +277,11 @@ fun JaniDashboardScreen(
                     )
 
                     if (!activeError.isNullOrBlank()) {
-                        ErrorBanner(activeError, onDismiss = { viewModel.dismissError() })
+                        ErrorBanner(
+                            message = activeError,
+                            onOpenSettings = { viewModel.selectSection(JaniNavSection.SETTINGS) },
+                            onDismiss = { viewModel.dismissError() }
+                        )
                     }
 
                     Spacer(Modifier.height(6.dp))
@@ -264,6 +308,25 @@ fun JaniDashboardScreen(
                                         onClick = { viewModel.selectSection(section) }
                                     )
                                 }
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Voice", style = MaterialTheme.typography.labelMedium, color = NeonIce)
+                                    VoiceGenderTogglePill(
+                                        voiceGender = settings.voiceGender,
+                                        onSelectGender = { viewModel.updateVoiceGender(it, announce = true) }
+                                    )
+                                }
+                                Spacer(Modifier.height(6.dp))
+                                VoiceVerifyBadgeChip(
+                                    isEnrolled = settings.ownerVoiceEnrolled,
+                                    lockEnabled = settings.voiceVerificationEnabled,
+                                    onClick = { viewModel.selectSection(JaniNavSection.SETTINGS) },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
                             SystemStatusCard(telemetry = telemetry)
                             Row(
@@ -301,12 +364,12 @@ fun JaniDashboardScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         AnimatedHolographicCore(
-                                            isListening = isListening,
+                                            isListening = isListening || continuousMode,
                                             isProcessing = aiProcessing,
                                             isSpeaking = isSpeaking,
                                             avatarSize = 185.dp
                                         )
-                                        if (isListening && partialTranscript.isNotBlank()) {
+                                        if ((isListening || continuousMode) && partialTranscript.isNotBlank()) {
                                             HoloPanel(modifier = Modifier.fillMaxWidth()) {
                                                 Text("Hearing: $partialTranscript", color = PulseGreen, style = MaterialTheme.typography.bodyMedium)
                                             }
@@ -350,6 +413,8 @@ fun JaniDashboardScreen(
                                             messagesState = messagesState,
                                             imageGenState = imageGenState,
                                             toolUiState = toolUiState,
+                                            apiKeyTestState = apiKeyTestState,
+                                            voiceVerifyState = voiceVerifyState,
                                             settings = settings,
                                             isProcessing = aiProcessing,
                                             onRequestMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
@@ -360,6 +425,15 @@ fun JaniDashboardScreen(
                                             },
                                             onRequestLocation = { locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) },
                                             onToggleService = ::togglePersistentServiceWithPermissions,
+                                            onToggleVoiceVerification = { enabled ->
+                                                if (enabled && !settings.ownerVoiceEnrolled) {
+                                                    triggerEnrollmentWithPermission()
+                                                } else {
+                                                    viewModel.updateVoiceVerificationEnabled(enabled)
+                                                }
+                                            },
+                                            onStartVoiceEnrollment = ::triggerEnrollmentWithPermission,
+                                            onTestVoiceMatch = ::triggerVoiceTestWithPermission,
                                             onSignOut = {
                                                 signOutUser(credentialManager, scope)
                                             }
@@ -382,6 +456,8 @@ fun JaniDashboardScreen(
                             Spacer(Modifier.height(6.dp))
                             HolographicWaveformBar(
                                 isListening = isListening,
+                                continuousMode = continuousMode,
+                                isArmed = isArmed,
                                 isSpeaking = isSpeaking,
                                 isProcessing = aiProcessing,
                                 rmsLevel = rmsLevel,
@@ -428,7 +504,7 @@ fun JaniDashboardScreen(
 
                     Spacer(Modifier.height(6.dp))
 
-                    // Horizontal HUD Nav Strip for all 7 modules
+                    // Horizontal HUD Nav Strip
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -444,9 +520,32 @@ fun JaniDashboardScreen(
                         }
                     }
 
+                    Spacer(Modifier.height(6.dp))
+
+                    // Voice Verify Lock + Male/Female Persona Strip
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        VoiceVerifyBadgeChip(
+                            isEnrolled = settings.ownerVoiceEnrolled,
+                            lockEnabled = settings.voiceVerificationEnabled,
+                            onClick = { viewModel.selectSection(JaniNavSection.SETTINGS) }
+                        )
+                        VoiceGenderTogglePill(
+                            voiceGender = settings.voiceGender,
+                            onSelectGender = { viewModel.updateVoiceGender(it, announce = true) }
+                        )
+                    }
+
                     if (!activeError.isNullOrBlank()) {
                         Spacer(Modifier.height(6.dp))
-                        ErrorBanner(activeError, onDismiss = { viewModel.dismissError() })
+                        ErrorBanner(
+                            message = activeError,
+                            onOpenSettings = { viewModel.selectSection(JaniNavSection.SETTINGS) },
+                            onDismiss = { viewModel.dismissError() }
+                        )
                     }
 
                     Spacer(Modifier.height(8.dp))
@@ -461,13 +560,13 @@ fun JaniDashboardScreen(
                     ) {
                         if (activeSection == JaniNavSection.HOME) {
                             AnimatedHolographicCore(
-                                isListening = isListening,
+                                isListening = isListening || continuousMode,
                                 isProcessing = aiProcessing,
                                 isSpeaking = isSpeaking,
                                 avatarSize = 158.dp
                             )
 
-                            if (isListening && partialTranscript.isNotBlank()) {
+                            if ((isListening || continuousMode) && partialTranscript.isNotBlank()) {
                                 HoloPanel(modifier = Modifier.fillMaxWidth()) {
                                     Text("Hearing: $partialTranscript", color = PulseGreen, style = MaterialTheme.typography.bodyMedium)
                                 }
@@ -529,6 +628,8 @@ fun JaniDashboardScreen(
                                 messagesState = messagesState,
                                 imageGenState = imageGenState,
                                 toolUiState = toolUiState,
+                                apiKeyTestState = apiKeyTestState,
+                                voiceVerifyState = voiceVerifyState,
                                 settings = settings,
                                 isProcessing = aiProcessing,
                                 onRequestMic = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
@@ -539,6 +640,15 @@ fun JaniDashboardScreen(
                                 },
                                 onRequestLocation = { locationLauncher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) },
                                 onToggleService = ::togglePersistentServiceWithPermissions,
+                                onToggleVoiceVerification = { enabled ->
+                                    if (enabled && !settings.ownerVoiceEnrolled) {
+                                        triggerEnrollmentWithPermission()
+                                    } else {
+                                        viewModel.updateVoiceVerificationEnabled(enabled)
+                                    }
+                                },
+                                onStartVoiceEnrollment = ::triggerEnrollmentWithPermission,
+                                onTestVoiceMatch = ::triggerVoiceTestWithPermission,
                                 onSignOut = {
                                     signOutUser(credentialManager, scope)
                                 }
@@ -560,6 +670,8 @@ fun JaniDashboardScreen(
                     Spacer(Modifier.height(6.dp))
                     HolographicWaveformBar(
                         isListening = isListening,
+                        continuousMode = continuousMode,
+                        isArmed = isArmed,
                         isSpeaking = isSpeaking,
                         isProcessing = aiProcessing,
                         rmsLevel = rmsLevel,
@@ -588,12 +700,17 @@ private fun ActiveModuleBody(
     messagesState: UiState<List<ChatMessage>>,
     imageGenState: com.example.ui.ImageGenUiState,
     toolUiState: com.example.ui.ToolUiState,
+    apiKeyTestState: com.example.ui.ApiKeyTestState,
+    voiceVerifyState: com.example.core.VoiceVerifyUiState,
     settings: com.example.data.prefs.JaniSettingsState,
     isProcessing: Boolean,
     onRequestMic: () -> Unit,
     onRequestNotif: () -> Unit,
     onRequestLocation: () -> Unit,
     onToggleService: (Boolean) -> Unit,
+    onToggleVoiceVerification: (Boolean) -> Unit,
+    onStartVoiceEnrollment: () -> Unit,
+    onTestVoiceMatch: () -> Unit,
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -655,10 +772,21 @@ private fun ActiveModuleBody(
                 userDisplayName = viewModel.userDisplayName,
                 userPhotoUrl = viewModel.userPhotoUrl,
                 settings = settings,
+                apiKeyTestState = apiKeyTestState,
+                voiceVerifyState = voiceVerifyState,
                 onSaveApiKey = { viewModel.updateCustomApiKey(it) },
+                onTestApiKey = { viewModel.testCustomApiKey(it) },
                 onToggleAutoSpeak = { viewModel.updateVoiceAutoSpeak(it) },
                 onToggleLockScreen = { viewModel.updateLockScreenMode(it) },
                 onTogglePersistentService = onToggleService,
+                onToggleWakeWordOnly = { viewModel.updateWakeWordOnly(it) },
+                onToggleVoiceVerification = onToggleVoiceVerification,
+                onToggleSmartNoiseFilter = { viewModel.updateSmartNoiseFilter(it) },
+                onStartVoiceEnrollment = onStartVoiceEnrollment,
+                onTestVoiceMatch = onTestVoiceMatch,
+                onClearOwnerVoice = { viewModel.clearOwnerVoice() },
+                onDismissVoiceVerify = { viewModel.dismissVoiceVerifyMessage() },
+                onSelectVoiceGender = { viewModel.updateVoiceGender(it, announce = true) },
                 onSelectLanguage = { viewModel.updatePreferredLanguage(it) },
                 onSignOut = onSignOut,
             )
@@ -744,7 +872,11 @@ private fun HudTopHeader(
 }
 
 @Composable
-private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
+private fun ErrorBanner(
+    message: String,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -761,9 +893,14 @@ private fun ErrorBanner(message: String, onDismiss: () -> Unit) {
             style = MaterialTheme.typography.bodyMedium,
             color = TextPrimary,
             modifier = Modifier.weight(1f),
-            maxLines = 2,
+            maxLines = 4,
             overflow = TextOverflow.Ellipsis
         )
+        if ("api key" in message.lowercase() || "settings" in message.lowercase()) {
+            TextButton(onClick = onOpenSettings) {
+                Text("Settings", color = HudCyan, style = MaterialTheme.typography.labelMedium)
+            }
+        }
         IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
             Icon(Icons.Default.Close, contentDescription = "Dismiss Error", tint = TextPrimary, modifier = Modifier.size(16.dp))
         }

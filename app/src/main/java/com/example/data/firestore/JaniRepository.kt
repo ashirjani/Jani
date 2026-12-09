@@ -188,6 +188,36 @@ class JaniRepository(
         )
     }
 
+    suspend fun fetchRecentMemories(userId: String): List<MemoryItem> = try {
+        val uid = requireUserId()
+        check(uid == userId)
+        val snap = db.collection("users").document(uid).collection("memories")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(40)
+            .get()
+            .await()
+        snap.toObjects(MemoryItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    suspend fun fetchRecentMessages(userId: String): List<ChatMessage> = try {
+        val uid = requireUserId()
+        check(uid == userId)
+        val snap = db.collection("users").document(uid).collection("messages")
+            .orderBy("createdAt", Query.Direction.ASCENDING)
+            .limitToLast(20)
+            .get()
+            .await()
+        snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptyList()
+    }
+
     suspend fun addMemory(
         userId: String,
         content: String,

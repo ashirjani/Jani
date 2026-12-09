@@ -12,21 +12,27 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.core.JaniAssistantRuntime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 class JaniAssistantService : Service() {
 
+    private var wakeLock: PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             _isRunning.value = false
+            releaseWakeLock()
+            JaniAssistantRuntime.get(applicationContext).stopAlwaysOnListening(stopForegroundService = false)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -54,12 +60,35 @@ class JaniAssistantService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
         _isRunning.value = true
+        acquireWakeLock()
+
+        // Ensure always-on continuous voice recognition runs even when screen is locked or backgrounded
+        JaniAssistantRuntime.get(applicationContext).startAlwaysOnListening(startForegroundService = false)
         return START_STICKY
     }
 
     override fun onDestroy() {
         super.onDestroy()
         _isRunning.value = false
+        releaseWakeLock()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JaniAI::AlwaysListenWakeLock").apply {
+            setReferenceCounted(false)
+            acquire()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
     }
 
     private fun createNotificationChannel() {
@@ -107,12 +136,12 @@ class JaniAssistantService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("JANI AI • Always Active")
-            .setContentText("Tap to speak or open command HUD")
+            .setContentTitle("JANI AI • 24/7 Mic Active")
+            .setContentText("Say 'Suno' or 'Jani Suno' anytime — silent continuous listening")
             .setOngoing(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(openIntent)
-            .addAction(0, "Voice", voiceIntent)
+            .addAction(0, "Open Voice", voiceIntent)
             .addAction(0, "Stop", stopIntent)
             .build()
     }
